@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Vercel Blob Studio - Standalone Web UI Application
-==================================================
-A modern, self-contained web dashboard for Backing up and Restoring Vercel Blob Storage.
+Vercel Blob & Railway S3 Studio - Standalone Web UI Application
+===============================================================
+A modern, self-contained web dashboard for Backing up, Restoring,
+and Migrating between Vercel Blob Storage and Railway Bucket (S3).
 Zero external dependencies (Pure Python 3 standard library).
 """
 
@@ -10,6 +11,8 @@ import argparse
 import concurrent.futures
 import datetime
 import glob
+import hashlib
+import hmac
 import http.server
 import json
 import mimetypes
@@ -23,10 +26,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 PORT = 5000
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_CONCURRENCY = 8
@@ -151,9 +155,9 @@ class VercelBlobClient:
 
         return all_blobs
 
-    def list_all_blobs_dict(self) -> Dict[str, Dict[str, Any]]:
+    def list_all_blobs_dict(self, prefix: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """List existing blobs mapped by pathname."""
-        blobs = self.list_all_blobs()
+        blobs = self.list_all_blobs(prefix=prefix)
         return {b.get("pathname"): b for b in blobs if b.get("pathname")}
 
     def upload_blob(
@@ -219,6 +223,281 @@ class VercelBlobClient:
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 pass
+        return True
+
+
+# =============================================================================
+# RAILWAY BUCKET (S3-COMPATIBLE) REST CLIENT (AWS SigV4)
+# =============================================================================
+class S3Client:
+    """Zero-dependency S3-compatible client with AWS Signature Version 4."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        access_key_id: str,
+        secret_access_key: str,
+        bucket_name: str,
+        region: str = "auto",
+        path_style: bool = True,
+    ):
+        self.endpoint_url = endpoint_url.strip().rstrip("/")
+        if not self.endpoint_url.startswith(("http://", "https://")):
+            self.endpoint_url = "https://" + self.endpoint_url
+        self.access_key_id = access_key_id.strip()
+        self.secret_access_key = secret_access_key.strip()
+        self.bucket_name = bucket_name.strip()
+        self.region = region.strip() or "auto"
+        self.path_style = path_style
+
+        parsed = urllib.parse.urlparse(self.endpoint_url)
+        self.scheme = parsed.scheme or "https"
+        self.host = parsed.netloc
+
+    def _get_path_and_host(self, key: str = "") -> Tuple[str, str]:
+        clean_key = key.lstrip("/")
+        if self.path_style:
+            path = f"/{self.bucket_name}/{clean_key}" if clean_key else f"/{self.bucket_name}"
+            host = self.host
+        else:
+            path = f"/{clean_key}" if clean_key else "/"
+            host = f"{self.bucket_name}.{self.host}"
+        return path, host
+
+    def _sign_request(
+        self,
+        method: str,
+        key: str = "",
+        query_params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        payload: bytes = b"",
+    ) -> Tuple[str, Dict[str, str]]:
+        path, host = self._get_path_and_host(key)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        datestamp = now.strftime("%Y%m%d")
+
+        req_headers = {k.lower(): str(v).strip() for k, v in (headers or {}).items()}
+        req_headers["host"] = host
+        req_headers["x-amz-date"] = amz_date
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        req_headers["x-amz-content-sha256"] = payload_hash
+
+        canonical_uri = "/" + "/".join(
+            urllib.parse.quote(seg, safe="-_.~") for seg in path.lstrip("/").split("/")
+        ) if path != "/" else "/"
+
+        canonical_query = ""
+        if query_params:
+            sorted_params = sorted((str(k), str(v)) for k, v in query_params.items())
+            canonical_query = "&".join(
+                f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+                for k, v in sorted_params
+            )
+
+        sorted_header_keys = sorted(req_headers.keys())
+        canonical_headers = "".join(f"{k}:{req_headers[k]}\n" for k in sorted_header_keys)
+        signed_headers = ";".join(sorted_header_keys)
+
+        canonical_request = (
+            f"{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        )
+
+        algorithm = "AWS4-HMAC-SHA256"
+        credential_scope = f"{datestamp}/{self.region}/s3/aws4_request"
+        string_to_sign = (
+            f"{algorithm}\n{amz_date}\n{credential_scope}\n{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+        )
+
+        def sign(k: bytes, msg: str) -> bytes:
+            return hmac.new(k, msg.encode("utf-8"), hashlib.sha256).digest()
+
+        k_date = sign(("AWS4" + self.secret_access_key).encode("utf-8"), datestamp)
+        k_region = sign(k_date, self.region)
+        k_service = sign(k_region, "s3")
+        k_signing = sign(k_service, "aws4_request")
+        signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        req_headers["Authorization"] = (
+            f"{algorithm} Credential={self.access_key_id}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+
+        full_url = f"{self.scheme}://{host}{canonical_uri}"
+        if canonical_query:
+            full_url += f"?{canonical_query}"
+
+        return full_url, req_headers
+
+    def test_connection(self) -> Dict[str, Any]:
+        """Test bucket access and credentials by issuing ListObjectsV2 (max-keys=1)."""
+        try:
+            url, headers = self._sign_request("GET", query_params={"list-type": "2", "max-keys": "1"})
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                xml_data = resp.read().decode("utf-8")
+                root = ET.fromstring(xml_data)
+                bucket_name = self.bucket_name
+                for child in root:
+                    if child.tag.split("}")[-1] == "Name" and child.text:
+                        bucket_name = child.text
+                return {"valid": True, "bucket": bucket_name}
+        except urllib.error.HTTPError as e:
+            if e.code in [401, 403]:
+                return {"valid": False, "error": f"Authentication failed (HTTP {e.code}). Invalid Access/Secret key."}
+            elif e.code == 404:
+                return {"valid": False, "error": f"Bucket '{self.bucket_name}' not found (HTTP 404)."}
+            return {"valid": False, "error": f"S3 HTTP error {e.code}: {e.reason}"}
+        except Exception as e:
+            return {"valid": False, "error": str(e)}
+
+    def list_all_objects(self, prefix: Optional[str] = None, limit_total: Optional[int] = None) -> List[Dict[str, Any]]:
+        """List all objects in the bucket with pagination."""
+        all_items = []
+        continuation_token = None
+        has_more = True
+
+        while has_more:
+            query_params: Dict[str, Any] = {"list-type": "2", "max-keys": "1000"}
+            if prefix:
+                query_params["prefix"] = prefix
+            if continuation_token:
+                query_params["continuation-token"] = continuation_token
+
+            url, headers = self._sign_request("GET", query_params=query_params)
+            req = urllib.request.Request(url, headers=headers)
+
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    xml_data = resp.read().decode("utf-8")
+            except urllib.error.HTTPError as e:
+                if e.code in [401, 403]:
+                    raise PermissionError(f"Authentication failed on S3 bucket: HTTP {e.code}")
+                raise RuntimeError(f"Failed to list S3 objects (HTTP {e.code}): {e.reason}")
+            except Exception as e:
+                raise RuntimeError(f"Error communicating with S3: {e}")
+
+            root = ET.fromstring(xml_data)
+            is_truncated = False
+            next_token = None
+
+            for child in root:
+                tag = child.tag.split("}")[-1]
+                if tag == "Contents":
+                    item: Dict[str, Any] = {}
+                    for prop in child:
+                        p_tag = prop.tag.split("}")[-1]
+                        if p_tag == "Key":
+                            item["pathname"] = prop.text or ""
+                        elif p_tag == "Size":
+                            item["size"] = int(prop.text) if prop.text else 0
+                        elif p_tag == "LastModified":
+                            item["uploadedAt"] = prop.text or ""
+                        elif p_tag == "ETag":
+                            item["etag"] = prop.text.strip('"') if prop.text else ""
+
+                    if item.get("pathname"):
+                        item["contentType"] = mimetypes.guess_type(item["pathname"])[0] or "application/octet-stream"
+                        all_items.append(item)
+                        if limit_total and len(all_items) >= limit_total:
+                            return all_items
+
+                elif tag == "IsTruncated":
+                    is_truncated = (child.text.lower() == "true") if child.text else False
+                elif tag == "NextContinuationToken":
+                    next_token = child.text
+
+            has_more = is_truncated and bool(next_token)
+            continuation_token = next_token
+
+        return all_items
+
+    def list_all_objects_dict(self, prefix: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        """List existing objects mapped by pathname/key."""
+        items = self.list_all_objects(prefix=prefix)
+        return {item.get("pathname"): item for item in items if item.get("pathname")}
+
+    def get_object_bytes(self, key: str) -> bytes:
+        """Download complete object bytes from S3."""
+        url, headers = self._sign_request("GET", key=key)
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+
+    def get_object_request(self, key: str) -> urllib.request.Request:
+        """Get signed urllib Request for streaming object download."""
+        url, headers = self._sign_request("GET", key=key)
+        return urllib.request.Request(url, headers=headers)
+
+    def upload_object(
+        self,
+        key: str,
+        content: bytes,
+        content_type: Optional[str] = None,
+    ) -> bool:
+        """Upload object via PUT with automatic MIME detection."""
+        if not content_type:
+            content_type, _ = mimetypes.guess_type(key)
+            content_type = content_type or "application/octet-stream"
+
+        headers = {"Content-Type": content_type}
+        url, signed_headers = self._sign_request("PUT", key=key, headers=headers, payload=content)
+        req = urllib.request.Request(url, data=content, headers=signed_headers, method="PUT")
+
+        max_retries = 3
+        last_err = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    return True
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if e.code in [401, 403]:
+                    raise PermissionError(f"Authentication failed (HTTP {e.code}) on upload of {key}.")
+                time.sleep(attempt * 1.5)
+            except Exception as e:
+                last_err = e
+                time.sleep(attempt * 1.5)
+
+        raise RuntimeError(f"Failed to upload {key} to S3 after {max_retries} attempts: {last_err}")
+
+    def delete_objects(self, keys: List[str]) -> bool:
+        """Delete objects in batches or individually."""
+        if not keys:
+            return True
+
+        chunk_size = 500
+        for i in range(0, len(keys), chunk_size):
+            chunk = keys[i : i + chunk_size]
+            # Try S3 Multi-Object Delete XML
+            xml_lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<Delete><Quiet>true</Quiet>']
+            for k in chunk:
+                escaped_k = k.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                xml_lines.append(f"<Object><Key>{escaped_k}</Key></Object>")
+            xml_lines.append("</Delete>")
+            payload = "\n".join(xml_lines).encode("utf-8")
+
+            url, signed_headers = self._sign_request(
+                "POST",
+                query_params={"delete": ""},
+                headers={"Content-Type": "application/xml"},
+                payload=payload,
+            )
+            req = urllib.request.Request(url, data=payload, headers=signed_headers, method="POST")
+
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    continue
+            except Exception:
+                # Fallback to individual DELETE requests
+                for k in chunk:
+                    del_url, del_headers = self._sign_request("DELETE", key=k)
+                    del_req = urllib.request.Request(del_url, headers=del_headers, method="DELETE")
+                    try:
+                        with urllib.request.urlopen(del_req, timeout=15):
+                            pass
+                    except Exception:
+                        pass
         return True
 
 
@@ -310,9 +589,11 @@ class ProcessTracker:
 # =============================================================================
 # BACKUP CORE ENGINE
 # =============================================================================
-def download_blob_to_file(
-    blob: Dict[str, Any],
+def download_item_to_file(
+    item: Dict[str, Any],
     base_dir: str,
+    provider: str,
+    s3_client: Optional[S3Client],
     skip_existing: bool,
     progress: ProcessTracker,
     cancel_event: Optional[threading.Event] = None,
@@ -320,9 +601,9 @@ def download_blob_to_file(
     if cancel_event and cancel_event.is_set():
         return False, "Cancelled"
 
-    pathname = sanitize_pathname(blob.get("pathname", "blob"))
+    pathname = sanitize_pathname(item.get("pathname", "blob"))
     dest_path = os.path.join(base_dir, pathname)
-    expected_size = blob.get("size", 0)
+    expected_size = item.get("size", 0)
 
     if skip_existing and os.path.isfile(dest_path):
         if os.path.getsize(dest_path) == expected_size:
@@ -343,7 +624,11 @@ def download_blob_to_file(
             return False, "Cancelled"
 
         try:
-            req = urllib.request.Request(blob["url"], headers={"User-Agent": f"VercelBlobStudio/{VERSION}"})
+            if provider == "s3" and s3_client:
+                req = s3_client.get_object_request(item.get("pathname", ""))
+            else:
+                req = urllib.request.Request(item["url"], headers={"User-Agent": f"VercelBlobStudio/{VERSION}"})
+
             with urllib.request.urlopen(req, timeout=60) as resp, open(temp_path, "wb") as f:
                 while True:
                     if cancel_event and cancel_event.is_set():
@@ -381,24 +666,30 @@ def download_blob_to_file(
     return False, f"Failed to download {pathname}"
 
 
-def download_blob_to_zip(
-    blob: Dict[str, Any],
+def download_item_to_zip(
+    item: Dict[str, Any],
     zip_archive: zipfile.ZipFile,
     zip_lock: threading.Lock,
+    provider: str,
+    s3_client: Optional[S3Client],
     progress: ProcessTracker,
     cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[bool, Optional[str]]:
     if cancel_event and cancel_event.is_set():
         return False, "Cancelled"
 
-    pathname = sanitize_pathname(blob.get("pathname", "blob"))
+    pathname = sanitize_pathname(item.get("pathname", "blob"))
     max_retries = 3
     for attempt in range(1, max_retries + 1):
         if cancel_event and cancel_event.is_set():
             return False, "Cancelled"
 
         try:
-            req = urllib.request.Request(blob["url"], headers={"User-Agent": f"VercelBlobStudio/{VERSION}"})
+            if provider == "s3" and s3_client:
+                req = s3_client.get_object_request(item.get("pathname", ""))
+            else:
+                req = urllib.request.Request(item["url"], headers={"User-Agent": f"VercelBlobStudio/{VERSION}"})
+
             data_chunks = []
             with urllib.request.urlopen(req, timeout=60) as resp:
                 while True:
@@ -413,7 +704,7 @@ def download_blob_to_zip(
             full_data = b"".join(data_chunks)
 
             zinfo = zipfile.ZipInfo(filename=pathname)
-            uploaded_at = blob.get("uploadedAt")
+            uploaded_at = item.get("uploadedAt")
             if uploaded_at:
                 try:
                     dt = datetime.datetime.fromisoformat(uploaded_at.replace("Z", "+00:00"))
@@ -453,7 +744,9 @@ def create_zip_from_folder(folder_path: str, zip_path: str):
 
 
 def perform_backup(
-    token: str,
+    provider: str = "vercel",
+    token: Optional[str] = None,
+    s3_config: Optional[Dict[str, Any]] = None,
     mode: str = "zip",
     output_dir: Optional[str] = None,
     output_zip: Optional[str] = None,
@@ -476,17 +769,19 @@ def perform_backup(
             except Exception:
                 pass
 
+    prefix_name = "railway_s3" if provider == "s3" else "vercel_blob"
     if mode in ["files", "both"]:
         if not output_dir:
-            output_dir = os.path.join(base_backups_dir, f"blob_files_{timestamp}")
+            output_dir = os.path.join(base_backups_dir, f"{prefix_name}_files_{timestamp}")
         output_dir = os.path.abspath(output_dir)
 
     if mode in ["zip", "both"]:
         if not output_zip:
-            output_zip = os.path.join(base_backups_dir, f"vercel_blob_backup_{timestamp}.zip")
+            output_zip = os.path.join(base_backups_dir, f"{prefix_name}_backup_{timestamp}.zip")
         output_zip = os.path.abspath(output_zip)
 
-    emit_log(f"Starting Vercel Blob Backup in mode: {mode.upper()}")
+    provider_label = "Railway Bucket (S3)" if provider == "s3" else "Vercel Blob"
+    emit_log(f"Starting {provider_label} Backup in mode: {mode.upper()}")
     if mode in ["files", "both"]:
         emit_log(f"📁 Target Folder: {output_dir}")
     if mode in ["zip", "both"]:
@@ -495,20 +790,40 @@ def perform_backup(
     if prefix:
         emit_log(f"🔍 Prefix Filter: '{prefix}'")
 
-    emit_log("Connecting to Vercel Blob API & fetching blob catalog...")
-    client = VercelBlobClient(token)
-    try:
-        blobs = client.list_all_blobs(prefix=prefix, limit_total=limit)
-    except Exception as e:
-        emit_log(f"❌ Error listing blobs: {e}", "error")
-        return {"success": False, "error": str(e)}
+    s3_client = None
+    if provider == "s3":
+        if not s3_config:
+            return {"success": False, "error": "S3 configuration is missing"}
+        emit_log(f"Connecting to Railway S3 bucket '{s3_config.get('bucket_name')}' ({s3_config.get('endpoint_url')})...")
+        s3_client = S3Client(
+            endpoint_url=s3_config.get("endpoint_url", ""),
+            access_key_id=s3_config.get("access_key_id", ""),
+            secret_access_key=s3_config.get("secret_access_key", ""),
+            bucket_name=s3_config.get("bucket_name", ""),
+            region=s3_config.get("region", "auto"),
+        )
+        try:
+            blobs = s3_client.list_all_objects(prefix=prefix, limit_total=limit)
+        except Exception as e:
+            emit_log(f"❌ Error listing S3 objects: {e}", "error")
+            return {"success": False, "error": str(e)}
+    else:
+        if not token:
+            return {"success": False, "error": "Vercel Blob token is missing"}
+        emit_log("Connecting to Vercel Blob API & fetching blob catalog...")
+        client = VercelBlobClient(token)
+        try:
+            blobs = client.list_all_blobs(prefix=prefix, limit_total=limit)
+        except Exception as e:
+            emit_log(f"❌ Error listing Vercel blobs: {e}", "error")
+            return {"success": False, "error": str(e)}
 
     total_files = len(blobs)
     total_bytes = sum(b.get("size", 0) for b in blobs)
-    emit_log(f"✅ Found {total_files:,} files in Vercel Blob store (Total: {format_bytes(total_bytes)}).")
+    emit_log(f"✅ Found {total_files:,} files in {provider_label} (Total: {format_bytes(total_bytes)}).")
 
     if total_files == 0:
-        emit_log("ℹ️ No blobs found to backup.")
+        emit_log("ℹ️ No files found to backup.")
         return {"success": True, "total_files": 0, "total_bytes": 0}
 
     if dry_run:
@@ -520,6 +835,7 @@ def perform_backup(
         return {"success": True, "dry_run": True, "total_files": total_files, "total_bytes": total_bytes}
 
     manifest_data = {
+        "provider": provider,
         "backup_date": datetime.datetime.now().isoformat(),
         "total_files": total_files,
         "total_bytes": total_bytes,
@@ -537,7 +853,9 @@ def perform_backup(
         os.makedirs(output_dir, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = {
-                executor.submit(download_blob_to_file, b, output_dir, skip_existing, progress, cancel_event): b
+                executor.submit(
+                    download_item_to_file, b, output_dir, provider, s3_client, skip_existing, progress, cancel_event
+                ): b
                 for b in blobs
             }
             for future in concurrent.futures.as_completed(futures):
@@ -559,7 +877,9 @@ def perform_backup(
         with zipfile.ZipFile(output_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
                 futures = {
-                    executor.submit(download_blob_to_zip, b, zf, zip_lock, progress, cancel_event): b
+                    executor.submit(
+                        download_item_to_zip, b, zf, zip_lock, provider, s3_client, progress, cancel_event
+                    ): b
                     for b in blobs
                 }
                 for future in concurrent.futures.as_completed(futures):
@@ -577,7 +897,9 @@ def perform_backup(
         os.makedirs(output_dir, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = {
-                executor.submit(download_blob_to_file, b, output_dir, skip_existing, progress, cancel_event): b
+                executor.submit(
+                    download_item_to_file, b, output_dir, provider, s3_client, skip_existing, progress, cancel_event
+                ): b
                 for b in blobs
             }
             for future in concurrent.futures.as_completed(futures):
@@ -651,7 +973,7 @@ class BackupItem:
 
 
 def list_available_backups() -> List[Dict[str, Any]]:
-    search_patterns = ["./backups/*.zip", "./backups/blob_files_*", "./*.zip"]
+    search_patterns = ["./backups/*.zip", "./backups/*_files_*", "./*.zip"]
     results = []
     seen = set()
     for pattern in search_patterns:
@@ -774,7 +1096,9 @@ def load_backup_source(source_path: str, filter_prefix: Optional[str] = None) ->
 
 def upload_single_item(
     item: BackupItem,
-    client: VercelBlobClient,
+    dest_provider: str,
+    vercel_client: Optional[VercelBlobClient],
+    s3_client: Optional[S3Client],
     target_prefix: Optional[str],
     add_random_suffix: bool,
     progress: ProcessTracker,
@@ -790,12 +1114,19 @@ def upload_single_item(
         if cancel_event and cancel_event.is_set():
             return False, "Cancelled"
 
-        client.upload_blob(
-            pathname=dest_pathname,
-            content=content,
-            content_type=item.content_type,
-            add_random_suffix=add_random_suffix,
-        )
+        if dest_provider == "s3" and s3_client:
+            s3_client.upload_object(
+                key=dest_pathname,
+                content=content,
+                content_type=item.content_type,
+            )
+        elif vercel_client:
+            vercel_client.upload_blob(
+                pathname=dest_pathname,
+                content=content,
+                content_type=item.content_type,
+                add_random_suffix=add_random_suffix,
+            )
         progress.update(len(content), filename=dest_pathname)
         return True, None
     except Exception as e:
@@ -804,8 +1135,10 @@ def upload_single_item(
 
 
 def perform_restore(
-    token: str,
-    source: str,
+    dest_provider: str = "vercel",
+    token: Optional[str] = None,
+    s3_config: Optional[Dict[str, Any]] = None,
+    source: str = "",
     concurrency: int = DEFAULT_CONCURRENCY,
     target_prefix: Optional[str] = None,
     filter_prefix: Optional[str] = None,
@@ -828,13 +1161,15 @@ def perform_restore(
             except Exception:
                 pass
 
-    emit_log(f"Starting Vercel Blob Restore from: {abs_source} ({source_type})")
+    provider_label = "Railway Bucket (S3)" if dest_provider == "s3" else "Vercel Blob"
+    emit_log(f"Starting Restore from: {abs_source} ({source_type}) ➔ {provider_label}")
     emit_log(f"⚡ Concurrency: {concurrency} workers")
     if target_prefix:
         emit_log(f"🎯 Target Prefix: '{target_prefix}'")
     if filter_prefix:
         emit_log(f"🔍 Source Filter: '{filter_prefix}'")
-    emit_log(f"🏷️ Random Suffix: {'Enabled' if add_random_suffix else 'Disabled (exact paths)'}")
+    if dest_provider == "vercel":
+        emit_log(f"🏷️ Random Suffix: {'Enabled' if add_random_suffix else 'Disabled (exact paths)'}")
 
     emit_log("🔍 Scanning backup source & inspecting contents...")
     try:
@@ -850,7 +1185,7 @@ def perform_restore(
     total_bytes = sum(item.size for item in items)
     emit_log(f"✅ Found {total_files:,} files to restore (Total: {format_bytes(total_bytes)}).")
     if manifest:
-        emit_log(f"ℹ️ Backup Manifest Date: {manifest.get('backup_date', 'unknown')}")
+        emit_log(f"ℹ️ Backup Manifest Date: {manifest.get('backup_date', 'unknown')} (Origin: {manifest.get('provider', 'vercel')})")
 
     if total_files == 0:
         emit_log("ℹ️ No matching files found to restore.")
@@ -865,28 +1200,57 @@ def perform_restore(
             emit_log(f"  ... and {total_files - 10} more files.")
         return {"success": True, "dry_run": True, "total_files": total_files, "total_bytes": total_bytes}
 
-    client = VercelBlobClient(token)
+    vercel_client = None
+    s3_client = None
+
+    if dest_provider == "s3":
+        if not s3_config:
+            return {"success": False, "error": "S3 configuration is required"}
+        s3_client = S3Client(
+            endpoint_url=s3_config.get("endpoint_url", ""),
+            access_key_id=s3_config.get("access_key_id", ""),
+            secret_access_key=s3_config.get("secret_access_key", ""),
+            bucket_name=s3_config.get("bucket_name", ""),
+            region=s3_config.get("region", "auto"),
+        )
+    else:
+        if not token:
+            return {"success": False, "error": "Vercel Blob token is required"}
+        vercel_client = VercelBlobClient(token)
 
     if clean_target:
-        emit_log("🧹 Fetching existing files in blob store to clean...")
-        existing_blobs = client.list_all_blobs()
-        if existing_blobs:
-            urls_to_delete = [b["url"] for b in existing_blobs if "url" in b]
-            emit_log(f"⚠️ Deleting {len(urls_to_delete)} existing blob(s)...", "warning")
-            client.delete_blobs(urls_to_delete)
-            emit_log("✅ Store cleaned.")
+        emit_log(f"🧹 Fetching existing items in destination {provider_label} to clean...")
+        if dest_provider == "s3" and s3_client:
+            existing = s3_client.list_all_objects()
+            if existing:
+                keys = [b["pathname"] for b in existing if b.get("pathname")]
+                emit_log(f"⚠️ Deleting {len(keys)} existing object(s) from S3...", "warning")
+                s3_client.delete_objects(keys)
+                emit_log("✅ S3 Bucket cleaned.")
+        elif vercel_client:
+            existing_blobs = vercel_client.list_all_blobs()
+            if existing_blobs:
+                urls_to_delete = [b["url"] for b in existing_blobs if "url" in b]
+                emit_log(f"⚠️ Deleting {len(urls_to_delete)} existing blob(s)...", "warning")
+                vercel_client.delete_blobs(urls_to_delete)
+                emit_log("✅ Vercel Store cleaned.")
 
     to_upload = items
     skipped_count = 0
     skipped_bytes = 0
 
     if skip_existing and not clean_target:
-        emit_log("🔍 Checking existing store catalog for resume / skip...")
-        existing_blobs_dict = client.list_all_blobs_dict()
+        emit_log(f"🔍 Checking existing {provider_label} catalog for resume / skip...")
+        existing_map = {}
+        if dest_provider == "s3" and s3_client:
+            existing_map = s3_client.list_all_objects_dict()
+        elif vercel_client:
+            existing_map = vercel_client.list_all_blobs_dict()
+
         filtered_items = []
         for item in items:
             dest = f"{target_prefix.rstrip('/')}/{item.pathname}" if target_prefix else item.pathname
-            if dest in existing_blobs_dict and existing_blobs_dict[dest].get("size") == item.size:
+            if dest in existing_map and existing_map[dest].get("size") == item.size:
                 skipped_count += 1
                 skipped_bytes += item.size
             else:
@@ -895,7 +1259,7 @@ def perform_restore(
         if skipped_count > 0:
             emit_log(f"⏩ Found {skipped_count} identical files already in store (skipping).")
 
-    emit_log(f"🚀 Restoring {len(to_upload)} files to Vercel Blob ({format_bytes(sum(i.size for i in to_upload))})...")
+    emit_log(f"🚀 Restoring {len(to_upload)} files to {provider_label} ({format_bytes(sum(i.size for i in to_upload))})...")
     start_time = time.time()
     progress = ProcessTracker(total_files=total_files, total_bytes=total_bytes, callback=progress_callback)
 
@@ -910,7 +1274,9 @@ def perform_restore(
             executor.submit(
                 upload_single_item,
                 item,
-                client,
+                dest_provider,
+                vercel_client,
+                s3_client,
                 target_prefix,
                 add_random_suffix,
                 progress,
@@ -946,6 +1312,252 @@ def perform_restore(
         "success": len(errors) == 0,
         "total_files": total_files,
         "restored_files": len(to_upload) - len(errors),
+        "skipped_files": skipped_count,
+        "errors": errors,
+        "elapsed_seconds": elapsed,
+    }
+
+
+# =============================================================================
+# DIRECT CLOUD-TO-CLOUD MIGRATION ENGINE
+# =============================================================================
+def migrate_single_item(
+    item: Dict[str, Any],
+    source_provider: str,
+    source_vercel: Optional[VercelBlobClient],
+    source_s3: Optional[S3Client],
+    dest_provider: str,
+    dest_vercel: Optional[VercelBlobClient],
+    dest_s3: Optional[S3Client],
+    target_prefix: Optional[str],
+    progress: ProcessTracker,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[bool, Optional[str]]:
+    if cancel_event and cancel_event.is_set():
+        return False, "Cancelled"
+
+    raw_path = item.get("pathname", "blob")
+    dest_pathname = f"{target_prefix.rstrip('/')}/{raw_path}" if target_prefix else raw_path
+    content_type = item.get("contentType") or mimetypes.guess_type(dest_pathname)[0] or "application/octet-stream"
+
+    try:
+        # Fetch from source in memory
+        if source_provider == "s3" and source_s3:
+            content = source_s3.get_object_bytes(raw_path)
+        else:
+            req = urllib.request.Request(item["url"], headers={"User-Agent": f"VercelBlobStudio/{VERSION}"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                content = resp.read()
+
+        if cancel_event and cancel_event.is_set():
+            return False, "Cancelled"
+
+        # Upload to destination
+        if dest_provider == "s3" and dest_s3:
+            dest_s3.upload_object(key=dest_pathname, content=content, content_type=content_type)
+        elif dest_vercel:
+            dest_vercel.upload_blob(pathname=dest_pathname, content=content, content_type=content_type, add_random_suffix=False)
+
+        progress.update(len(content), filename=dest_pathname)
+        return True, None
+    except Exception as e:
+        progress.update(0, failed=True, filename=dest_pathname)
+        return False, f"Error migrating {dest_pathname}: {e}"
+
+
+def perform_migration(
+    source_provider: str,
+    source_token: Optional[str] = None,
+    source_s3_config: Optional[Dict[str, Any]] = None,
+    dest_provider: str = "s3",
+    dest_token: Optional[str] = None,
+    dest_s3_config: Optional[Dict[str, Any]] = None,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    target_prefix: Optional[str] = None,
+    filter_prefix: Optional[str] = None,
+    skip_existing: bool = True,
+    clean_target: bool = False,
+    limit: Optional[int] = None,
+    dry_run: bool = False,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    log_callback: Optional[Callable[[str, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    def emit_log(msg: str, level: str = "info"):
+        if log_callback:
+            try:
+                log_callback(msg, level)
+            except Exception:
+                pass
+
+    src_label = "Railway Bucket (S3)" if source_provider == "s3" else "Vercel Blob"
+    dst_label = "Railway Bucket (S3)" if dest_provider == "s3" else "Vercel Blob"
+
+    emit_log(f"🚀 Initializing Direct Cloud-to-Cloud Migration: {src_label} ➔ {dst_label}")
+    emit_log(f"⚡ Concurrency: {concurrency} workers")
+    if target_prefix:
+        emit_log(f"🎯 Target Prefix: '{target_prefix}'")
+    if filter_prefix:
+        emit_log(f"🔍 Source Filter: '{filter_prefix}'")
+
+    source_vercel = None
+    source_s3 = None
+    dest_vercel = None
+    dest_s3 = None
+
+    emit_log(f"Connecting to source {src_label}...")
+    if source_provider == "s3":
+        if not source_s3_config:
+            return {"success": False, "error": "Source S3 configuration missing"}
+        source_s3 = S3Client(
+            endpoint_url=source_s3_config.get("endpoint_url", ""),
+            access_key_id=source_s3_config.get("access_key_id", ""),
+            secret_access_key=source_s3_config.get("secret_access_key", ""),
+            bucket_name=source_s3_config.get("bucket_name", ""),
+            region=source_s3_config.get("region", "auto"),
+        )
+        try:
+            items = source_s3.list_all_objects(prefix=filter_prefix, limit_total=limit)
+        except Exception as e:
+            emit_log(f"❌ Error fetching source S3 objects: {e}", "error")
+            return {"success": False, "error": str(e)}
+    else:
+        if not source_token:
+            return {"success": False, "error": "Source Vercel token missing"}
+        source_vercel = VercelBlobClient(source_token)
+        try:
+            items = source_vercel.list_all_blobs(prefix=filter_prefix, limit_total=limit)
+        except Exception as e:
+            emit_log(f"❌ Error fetching source Vercel blobs: {e}", "error")
+            return {"success": False, "error": str(e)}
+
+    emit_log(f"Connecting to destination {dst_label}...")
+    if dest_provider == "s3":
+        if not dest_s3_config:
+            return {"success": False, "error": "Destination S3 configuration missing"}
+        dest_s3 = S3Client(
+            endpoint_url=dest_s3_config.get("endpoint_url", ""),
+            access_key_id=dest_s3_config.get("access_key_id", ""),
+            secret_access_key=dest_s3_config.get("secret_access_key", ""),
+            bucket_name=dest_s3_config.get("bucket_name", ""),
+            region=dest_s3_config.get("region", "auto"),
+        )
+    else:
+        if not dest_token:
+            return {"success": False, "error": "Destination Vercel token missing"}
+        dest_vercel = VercelBlobClient(dest_token)
+
+    total_files = len(items)
+    total_bytes = sum(item.get("size", 0) for item in items)
+    emit_log(f"✅ Found {total_files:,} items in source ({format_bytes(total_bytes)}).")
+
+    if total_files == 0:
+        emit_log("ℹ️ No items found to migrate.")
+        return {"success": True, "total_files": 0, "total_bytes": 0}
+
+    if dry_run:
+        emit_log("🔎 [DRY RUN] Migration preview:")
+        for idx, item in enumerate(items[:10], 1):
+            raw_path = item.get("pathname", "")
+            dest = f"{target_prefix.rstrip('/')}/{raw_path}" if target_prefix else raw_path
+            emit_log(f"  {idx:2d}. {raw_path} ➔ {dest} ({format_bytes(item.get('size', 0))})")
+        if total_files > 10:
+            emit_log(f"  ... and {total_files - 10} more files.")
+        return {"success": True, "dry_run": True, "total_files": total_files, "total_bytes": total_bytes}
+
+    if clean_target:
+        emit_log(f"🧹 Wiping destination {dst_label} before migration...")
+        if dest_provider == "s3" and dest_s3:
+            existing = dest_s3.list_all_objects()
+            if existing:
+                keys = [b["pathname"] for b in existing if b.get("pathname")]
+                emit_log(f"⚠️ Deleting {len(keys)} existing object(s) from target S3...", "warning")
+                dest_s3.delete_objects(keys)
+        elif dest_vercel:
+            existing_blobs = dest_vercel.list_all_blobs()
+            if existing_blobs:
+                urls_to_delete = [b["url"] for b in existing_blobs if "url" in b]
+                emit_log(f"⚠️ Deleting {len(urls_to_delete)} existing blob(s)...", "warning")
+                dest_vercel.delete_blobs(urls_to_delete)
+        emit_log("✅ Destination cleaned.")
+
+    to_migrate = items
+    skipped_count = 0
+    skipped_bytes = 0
+
+    if skip_existing and not clean_target:
+        emit_log(f"🔍 Checking existing {dst_label} catalog for resume / skip...")
+        existing_map = {}
+        if dest_provider == "s3" and dest_s3:
+            existing_map = dest_s3.list_all_objects_dict()
+        elif dest_vercel:
+            existing_map = dest_vercel.list_all_blobs_dict()
+
+        filtered_items = []
+        for item in items:
+            raw_path = item.get("pathname", "")
+            dest = f"{target_prefix.rstrip('/')}/{raw_path}" if target_prefix else raw_path
+            if dest in existing_map and existing_map[dest].get("size") == item.get("size"):
+                skipped_count += 1
+                skipped_bytes += item.get("size", 0)
+            else:
+                filtered_items.append(item)
+        to_migrate = filtered_items
+        if skipped_count > 0:
+            emit_log(f"⏩ Found {skipped_count} identical files already in destination (skipping).")
+
+    emit_log(f"🚀 Streaming {len(to_migrate)} files directly to {dst_label}...")
+    start_time = time.time()
+    progress = ProcessTracker(total_files=total_files, total_bytes=total_bytes, callback=progress_callback)
+
+    if skipped_count > 0:
+        for _ in range(skipped_count):
+            progress.update(0, skipped=True)
+        progress.update_bytes_stream(skipped_bytes)
+
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = {
+            executor.submit(
+                migrate_single_item,
+                item,
+                source_provider,
+                source_vercel,
+                source_s3,
+                dest_provider,
+                dest_vercel,
+                dest_s3,
+                target_prefix,
+                progress,
+                cancel_event,
+            ): item
+            for item in to_migrate
+        }
+        for future in concurrent.futures.as_completed(futures):
+            if cancel_event and cancel_event.is_set():
+                break
+            success, err = future.result()
+            if not success and err:
+                errors.append(err)
+                emit_log(f"⚠️ {err}", "warning")
+
+    elapsed = max(0.1, time.time() - start_time)
+    migrated_bytes = sum(item.get("size", 0) for item in to_migrate)
+
+    if cancel_event and cancel_event.is_set():
+        emit_log("🛑 Migration cancelled by user.", "warning")
+        return {"success": False, "cancelled": True, "error": "Operation cancelled."}
+
+    if errors:
+        emit_log(f"⚠️ Migration completed with {len(errors)} error(s) in {format_seconds(elapsed)}", "warning")
+    else:
+        emit_log(f"🎉 Direct Migration successfully completed in {format_seconds(elapsed)}!", "success")
+
+    emit_log(f"📊 Transferred: {len(to_migrate) - len(errors)}/{total_files} files ({format_bytes(migrated_bytes)})")
+    return {
+        "success": len(errors) == 0,
+        "total_files": total_files,
+        "migrated_files": len(to_migrate) - len(errors),
         "skipped_files": skipped_count,
         "errors": errors,
         "elapsed_seconds": elapsed,
@@ -1070,7 +1682,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Vercel Blob Studio | Backup & Restore</title>
+  <title>Vercel Blob & Railway S3 Studio | Backup, Restore & Migrate</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
@@ -1107,28 +1719,29 @@ HTML_PAGE = """<!DOCTYPE html>
   <header class="border-b border-slate-800 bg-slate-900/60 backdrop-blur-md sticky top-0 z-40">
     <div class="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
       <div class="flex items-center gap-3">
-        <div class="h-9 w-9 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center shadow-lg shadow-emerald-500/20 ring-1 ring-white/20">
+        <div class="h-9 w-9 rounded-xl bg-gradient-to-tr from-emerald-500 to-indigo-500 flex items-center justify-center shadow-lg shadow-emerald-500/20 ring-1 ring-white/20">
           <svg class="w-5 h-5 text-slate-950" viewBox="0 0 24 24" fill="currentColor">
             <path d="M12 2L2 19.7778H22L12 2Z"/>
           </svg>
         </div>
         <div>
           <h1 class="font-bold text-lg leading-none tracking-tight flex items-center gap-2">
-            Vercel Blob <span class="bg-gradient-to-r from-emerald-400 to-teal-300 bg-clip-text text-transparent">Studio</span>
+            Storage <span class="bg-gradient-to-r from-emerald-400 via-teal-300 to-indigo-400 bg-clip-text text-transparent">Studio</span>
           </h1>
-          <span class="text-[11px] text-slate-400 font-mono">Backup & Restore Dashboard</span>
+          <span class="text-[11px] text-slate-400 font-mono">Vercel Blob &bull; Railway Bucket (S3)</span>
         </div>
       </div>
 
       <!-- Navigation Tabs -->
       <div class="flex bg-slate-800/80 p-1 rounded-xl border border-slate-700/60 text-sm font-medium">
-        <button id="tab-btn-backup" onclick="switchTab('backup')" class="flex items-center gap-2 px-4 py-1.5 rounded-lg transition-all duration-200 bg-emerald-500 text-slate-950 font-semibold shadow-md shadow-emerald-500/20">
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
-          Backup
+        <button id="tab-btn-backup" onclick="switchTab('backup')" class="flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-lg transition-all duration-200 bg-emerald-500 text-slate-950 font-semibold shadow-md shadow-emerald-500/20 text-xs sm:text-sm">
+          <span>📦</span> Backup
         </button>
-        <button id="tab-btn-restore" onclick="switchTab('restore')" class="flex items-center gap-2 px-4 py-1.5 rounded-lg transition-all duration-200 text-slate-400 hover:text-slate-200">
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
-          Restore
+        <button id="tab-btn-restore" onclick="switchTab('restore')" class="flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-lg transition-all duration-200 text-slate-400 hover:text-slate-200 text-xs sm:text-sm">
+          <span>♻️</span> Restore
+        </button>
+        <button id="tab-btn-migrate" onclick="switchTab('migrate')" class="flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-lg transition-all duration-200 text-slate-400 hover:text-slate-200 text-xs sm:text-sm">
+          <span>🚀</span> Migrate
         </button>
       </div>
     </div>
@@ -1142,30 +1755,82 @@ HTML_PAGE = """<!DOCTYPE html>
     <!-- ========================================================================= -->
     <div id="tab-backup" class="space-y-6">
       
-      <!-- Token Input Card -->
+      <!-- Source Storage Provider Card -->
       <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
             <div class="h-7 w-7 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center font-semibold text-xs border border-emerald-500/20">1</div>
-            <h2 class="font-bold text-slate-100 text-base">Vercel Blob Access Token</h2>
+            <h2 class="font-bold text-slate-100 text-base">Select Source Storage Provider</h2>
           </div>
-          <span id="backup-token-status" class="text-xs font-mono px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Not verified</span>
+          <span id="backup-auth-status" class="text-xs font-mono px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Not verified</span>
         </div>
 
-        <div class="space-y-2">
+        <div class="grid grid-cols-2 gap-3 max-w-md">
+          <label class="cursor-pointer">
+            <input type="radio" name="backup-provider" value="vercel" checked class="peer sr-only" onchange="onBackupProviderChange()">
+            <div class="p-3 rounded-xl border border-slate-800 bg-slate-950/60 peer-checked:border-emerald-500 peer-checked:bg-emerald-950/20 peer-checked:ring-1 peer-checked:ring-emerald-500/40 text-center transition">
+              <span class="text-lg block mb-1">▲</span>
+              <span class="text-xs font-bold text-slate-200">Vercel Blob</span>
+            </div>
+          </label>
+          <label class="cursor-pointer">
+            <input type="radio" name="backup-provider" value="s3" class="peer sr-only" onchange="onBackupProviderChange()">
+            <div class="p-3 rounded-xl border border-slate-800 bg-slate-950/60 peer-checked:border-emerald-500 peer-checked:bg-emerald-950/20 peer-checked:ring-1 peer-checked:ring-emerald-500/40 text-center transition">
+              <span class="text-lg block mb-1">🚂</span>
+              <span class="text-xs font-bold text-slate-200">Railway S3 Bucket</span>
+            </div>
+          </label>
+        </div>
+
+        <!-- Vercel Form -->
+        <div id="backup-vercel-form" class="space-y-2 pt-2">
+          <label class="block text-xs font-medium text-slate-300">Vercel Read/Write Token</label>
           <div class="flex gap-2">
             <div class="relative flex-1">
               <input type="password" id="backup-token" placeholder="vercel_blob_rw_..." class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500/50 text-slate-200 placeholder:text-slate-600">
-              <button onclick="togglePassword('backup-token')" class="absolute right-3 top-2.5 text-slate-500 hover:text-slate-300 text-xs py-0.5 px-1.5 rounded">
-                👁️
-              </button>
+              <button onclick="togglePassword('backup-token')" class="absolute right-3 top-2.5 text-slate-500 hover:text-slate-300 text-xs py-0.5 px-1.5 rounded">👁️</button>
             </div>
-            <button onclick="testToken('backup')" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-medium text-sm rounded-xl border border-slate-700 transition flex items-center gap-2 shrink-0">
+            <button onclick="testVercelToken('backup')" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-medium text-sm rounded-xl border border-slate-700 transition flex items-center gap-2 shrink-0">
               <span id="backup-test-spin" class="hidden animate-spin">⏳</span> Test Token
             </button>
           </div>
-          <p class="text-xs text-slate-400">Enter your Vercel Blob Read/Write token. Saved automatically in your browser.</p>
         </div>
+
+        <!-- Railway S3 Form -->
+        <div id="backup-s3-form" class="hidden space-y-3 pt-2">
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">S3 Endpoint URL (e.g. Railway / Tigris)</label>
+              <input type="text" id="backup-s3-endpoint" placeholder="https://storage.railway.app or https://fly.storage.tigris.dev" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200 placeholder:text-slate-600">
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Bucket Name</label>
+              <input type="text" id="backup-s3-bucket" placeholder="my-railway-bucket" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200 placeholder:text-slate-600">
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Access Key ID (AWS_ACCESS_KEY_ID)</label>
+              <input type="text" id="backup-s3-key" placeholder="tid_... or access key" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200 placeholder:text-slate-600">
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Secret Access Key (AWS_SECRET_ACCESS_KEY)</label>
+              <div class="relative">
+                <input type="password" id="backup-s3-secret" placeholder="tsec_... or secret" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200 placeholder:text-slate-600">
+                <button onclick="togglePassword('backup-s3-secret')" class="absolute right-3 top-2 text-slate-500 hover:text-slate-300 text-xs">👁️</button>
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Region</label>
+              <input type="text" id="backup-s3-region" value="auto" placeholder="auto or us-east-1" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+            </div>
+            <div class="flex items-end">
+              <button onclick="testS3Credentials('backup')" class="w-full py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-medium text-sm rounded-xl border border-slate-700 transition flex items-center justify-center gap-2">
+                <span id="backup-s3-test-spin" class="hidden animate-spin">⏳</span> Test S3 Connection
+              </button>
+            </div>
+          </div>
+          <p class="text-[11px] text-slate-400">💡 Tip: In Railway dashboard, copy variables: <code class="text-emerald-400">AWS_ENDPOINT_URL_S3</code>, <code class="text-emerald-400">AWS_ACCESS_KEY_ID</code>, <code class="text-emerald-400">AWS_SECRET_ACCESS_KEY</code>, and <code class="text-emerald-400">BUCKET_NAME</code>.</p>
+        </div>
+
       </div>
 
       <!-- Format & Location Card -->
@@ -1278,33 +1943,81 @@ HTML_PAGE = """<!DOCTYPE html>
     <!-- ========================================================================= -->
     <div id="tab-restore" class="hidden space-y-6">
 
-      <!-- Destination Token Card -->
+      <!-- Destination Provider Card -->
       <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
             <div class="h-7 w-7 rounded-lg bg-teal-500/10 text-teal-400 flex items-center justify-center font-semibold text-xs border border-teal-500/20">1</div>
-            <h2 class="font-bold text-slate-100 text-base">Destination Vercel Blob Token</h2>
+            <h2 class="font-bold text-slate-100 text-base">Select Destination Storage Provider</h2>
           </div>
-          <span id="restore-token-status" class="text-xs font-mono px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Not verified</span>
+          <span id="restore-auth-status" class="text-xs font-mono px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Not verified</span>
         </div>
 
-        <div class="space-y-2">
+        <div class="grid grid-cols-2 gap-3 max-w-md">
+          <label class="cursor-pointer">
+            <input type="radio" name="restore-provider" value="vercel" checked class="peer sr-only" onchange="onRestoreProviderChange()">
+            <div class="p-3 rounded-xl border border-slate-800 bg-slate-950/60 peer-checked:border-teal-500 peer-checked:bg-teal-950/20 peer-checked:ring-1 peer-checked:ring-teal-500/40 text-center transition">
+              <span class="text-lg block mb-1">▲</span>
+              <span class="text-xs font-bold text-slate-200">Vercel Blob</span>
+            </div>
+          </label>
+          <label class="cursor-pointer">
+            <input type="radio" name="restore-provider" value="s3" class="peer sr-only" onchange="onRestoreProviderChange()">
+            <div class="p-3 rounded-xl border border-slate-800 bg-slate-950/60 peer-checked:border-teal-500 peer-checked:bg-teal-950/20 peer-checked:ring-1 peer-checked:ring-teal-500/40 text-center transition">
+              <span class="text-lg block mb-1">🚂</span>
+              <span class="text-xs font-bold text-slate-200">Railway S3 Bucket</span>
+            </div>
+          </label>
+        </div>
+
+        <!-- Destination Vercel Form -->
+        <div id="restore-vercel-form" class="space-y-2 pt-2">
+          <label class="block text-xs font-medium text-slate-300">Destination Vercel Blob Token</label>
           <div class="flex gap-2">
             <div class="relative flex-1">
               <input type="password" id="restore-token" placeholder="vercel_blob_rw_..." class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-teal-500/50 text-slate-200 placeholder:text-slate-600">
-              <button onclick="togglePassword('restore-token')" class="absolute right-3 top-2.5 text-slate-500 hover:text-slate-300 text-xs py-0.5 px-1.5 rounded">
-                👁️
-              </button>
+              <button onclick="togglePassword('restore-token')" class="absolute right-3 top-2.5 text-slate-500 hover:text-slate-300 text-xs py-0.5 px-1.5 rounded">👁️</button>
             </div>
-            <button onclick="testToken('restore')" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-medium text-sm rounded-xl border border-slate-700 transition flex items-center gap-2 shrink-0">
+            <button onclick="testVercelToken('restore')" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-medium text-sm rounded-xl border border-slate-700 transition flex items-center gap-2 shrink-0">
               <span id="restore-test-spin" class="hidden animate-spin">⏳</span> Test Token
             </button>
           </div>
-          <p class="text-xs text-slate-400 flex items-center justify-between">
-            <span>Target store token where backup files will be uploaded.</span>
-            <button onclick="copyBackupTokenToRestore()" class="text-teal-400 hover:underline">Copy from Backup tab</button>
-          </p>
         </div>
+
+        <!-- Destination Railway S3 Form -->
+        <div id="restore-s3-form" class="hidden space-y-3 pt-2">
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">S3 Endpoint URL</label>
+              <input type="text" id="restore-s3-endpoint" placeholder="https://storage.railway.app" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Target Bucket Name</label>
+              <input type="text" id="restore-s3-bucket" placeholder="target-bucket-name" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Access Key ID</label>
+              <input type="text" id="restore-s3-key" placeholder="Access key" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Secret Access Key</label>
+              <div class="relative">
+                <input type="password" id="restore-s3-secret" placeholder="Secret key" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+                <button onclick="togglePassword('restore-s3-secret')" class="absolute right-3 top-2 text-slate-500 hover:text-slate-300 text-xs">👁️</button>
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Region</label>
+              <input type="text" id="restore-s3-region" value="auto" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+            </div>
+            <div class="flex items-end">
+              <button onclick="testS3Credentials('restore')" class="w-full py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-medium text-sm rounded-xl border border-slate-700 transition flex items-center justify-center gap-2">
+                <span id="restore-s3-test-spin" class="hidden animate-spin">⏳</span> Test S3 Connection
+              </button>
+            </div>
+          </div>
+        </div>
+
       </div>
 
       <!-- Backup Selection Card -->
@@ -1347,7 +2060,7 @@ HTML_PAGE = """<!DOCTYPE html>
           
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4 pt-4 border-t border-slate-800/80">
             <div>
-              <label class="block text-xs font-medium text-slate-300 mb-1">Prepend Subfolder Prefix in Blob</label>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Prepend Subfolder Prefix in Store</label>
               <input type="text" id="restore-target-prefix" placeholder="e.g. restored/ (leave empty for root)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-sm font-mono text-slate-200 placeholder:text-slate-600">
             </div>
 
@@ -1372,10 +2085,10 @@ HTML_PAGE = """<!DOCTYPE html>
                 </label>
               </div>
 
-              <div class="flex items-center gap-3">
+              <div id="restore-suffix-container" class="flex items-center gap-3">
                 <input type="checkbox" id="restore-random-suffix" class="h-4 w-4 rounded bg-slate-950 border-slate-700 text-teal-500 focus:ring-teal-500/50">
                 <label for="restore-random-suffix" class="text-xs text-slate-300 select-none">
-                  <span class="font-semibold text-slate-200">Append random hash suffix</span> (Off = exact original paths)
+                  <span class="font-semibold text-slate-200">Append random hash suffix</span> (Vercel only)
                 </label>
               </div>
             </div>
@@ -1384,7 +2097,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <div class="flex items-center gap-3">
                 <input type="checkbox" id="restore-clean" class="h-4 w-4 rounded bg-slate-950 border-red-500/50 text-red-500 focus:ring-red-500/50">
                 <label for="restore-clean" class="text-xs text-red-300 select-none">
-                  <span class="font-bold text-red-400">⚠️ Wipe destination store first</span> (Deletes all existing blobs before restore)
+                  <span class="font-bold text-red-400">⚠️ Wipe destination store first</span> (Deletes all existing files before restore)
                 </label>
               </div>
 
@@ -1412,6 +2125,125 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <!-- ========================================================================= -->
+    <!-- TAB 3: CLOUD MIGRATION (DIRECT CLOUD-TO-CLOUD) -->
+    <!-- ========================================================================= -->
+    <div id="tab-migrate" class="hidden space-y-6">
+      
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        
+        <!-- Source Config -->
+        <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+          <div class="flex items-center gap-2 border-b border-slate-800 pb-3">
+            <span class="text-lg">📤</span>
+            <h2 class="font-bold text-slate-100 text-base">Origin (Source Cloud)</h2>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <label class="cursor-pointer">
+              <input type="radio" name="migrate-src-provider" value="vercel" checked class="peer sr-only" onchange="onMigrateProviderChange()">
+              <div class="p-2.5 rounded-xl border border-slate-800 bg-slate-950 peer-checked:border-indigo-500 peer-checked:bg-indigo-950/20 text-center text-xs font-bold transition">▲ Vercel Blob</div>
+            </label>
+            <label class="cursor-pointer">
+              <input type="radio" name="migrate-src-provider" value="s3" class="peer sr-only" onchange="onMigrateProviderChange()">
+              <div class="p-2.5 rounded-xl border border-slate-800 bg-slate-950 peer-checked:border-indigo-500 peer-checked:bg-indigo-950/20 text-center text-xs font-bold transition">🚂 Railway S3</div>
+            </label>
+          </div>
+
+          <!-- Vercel Source -->
+          <div id="migrate-src-vercel-box" class="space-y-2">
+            <label class="block text-xs font-medium text-slate-300">Source Vercel Token</label>
+            <input type="password" id="migrate-src-token" placeholder="vercel_blob_rw_..." class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+          </div>
+
+          <!-- S3 Source -->
+          <div id="migrate-src-s3-box" class="hidden space-y-2">
+            <input type="text" id="migrate-src-s3-endpoint" placeholder="Endpoint: https://storage.railway.app" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+            <input type="text" id="migrate-src-s3-bucket" placeholder="Source Bucket Name" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+            <input type="text" id="migrate-src-s3-key" placeholder="Access Key ID" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+            <input type="password" id="migrate-src-s3-secret" placeholder="Secret Access Key" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+          </div>
+        </div>
+
+        <!-- Destination Config -->
+        <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+          <div class="flex items-center gap-2 border-b border-slate-800 pb-3">
+            <span class="text-lg">📥</span>
+            <h2 class="font-bold text-slate-100 text-base">Destination (Target Cloud)</h2>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <label class="cursor-pointer">
+              <input type="radio" name="migrate-dst-provider" value="s3" checked class="peer sr-only" onchange="onMigrateProviderChange()">
+              <div class="p-2.5 rounded-xl border border-slate-800 bg-slate-950 peer-checked:border-indigo-500 peer-checked:bg-indigo-950/20 text-center text-xs font-bold transition">🚂 Railway S3</div>
+            </label>
+            <label class="cursor-pointer">
+              <input type="radio" name="migrate-dst-provider" value="vercel" class="peer sr-only" onchange="onMigrateProviderChange()">
+              <div class="p-2.5 rounded-xl border border-slate-800 bg-slate-950 peer-checked:border-indigo-500 peer-checked:bg-indigo-950/20 text-center text-xs font-bold transition">▲ Vercel Blob</div>
+            </label>
+          </div>
+
+          <!-- S3 Dest -->
+          <div id="migrate-dst-s3-box" class="space-y-2">
+            <input type="text" id="migrate-dst-s3-endpoint" placeholder="Endpoint: https://storage.railway.app" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+            <input type="text" id="migrate-dst-s3-bucket" placeholder="Target Bucket Name" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+            <input type="text" id="migrate-dst-s3-key" placeholder="Access Key ID" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+            <input type="password" id="migrate-dst-s3-secret" placeholder="Secret Access Key" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+          </div>
+
+          <!-- Vercel Dest -->
+          <div id="migrate-dst-vercel-box" class="hidden space-y-2">
+            <label class="block text-xs font-medium text-slate-300">Destination Vercel Token</label>
+            <input type="password" id="migrate-dst-token" placeholder="vercel_blob_rw_..." class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono text-slate-200">
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Migration Settings & Start -->
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label class="block text-xs font-medium text-slate-300 mb-1">Target Subfolder Prefix</label>
+            <input type="text" id="migrate-target-prefix" placeholder="e.g. vercel-backup/ (optional)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-300 mb-1">Source Filter Prefix</label>
+            <input type="text" id="migrate-filter-prefix" placeholder="e.g. images/ (optional)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-300 mb-1">Worker Threads</label>
+            <div class="flex items-center gap-3 pt-1">
+              <input type="range" id="migrate-concurrency" min="1" max="32" value="8" class="flex-1 accent-indigo-500" oninput="document.getElementById('migrate-conc-val').innerText = this.value">
+              <span id="migrate-conc-val" class="font-mono text-sm text-indigo-400 font-bold w-6 text-right">8</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-slate-800">
+          <div class="flex items-center gap-4">
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input type="checkbox" id="migrate-skip" checked class="rounded bg-slate-950 text-indigo-500"> Skip Existing
+            </label>
+            <label class="flex items-center gap-2 text-xs text-red-300 cursor-pointer">
+              <input type="checkbox" id="migrate-clean" class="rounded bg-slate-950 text-red-500"> Wipe Target First
+            </label>
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input type="checkbox" id="migrate-dryrun" class="rounded bg-slate-950 text-indigo-500"> Dry Run
+            </label>
+          </div>
+
+          <div class="flex items-center gap-3">
+            <button id="migrate-cancel-btn" onclick="cancelTask()" class="hidden px-5 py-2.5 rounded-xl bg-red-500/20 text-red-300 font-semibold text-xs border border-red-500/30">🛑 Cancel</button>
+            <button id="migrate-start-btn" onclick="startMigration()" class="px-6 py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-purple-500 hover:from-indigo-400 hover:to-purple-400 text-white font-bold text-sm shadow-lg shadow-indigo-500/20 active:scale-95 transition">
+              🚀 Start Direct Migration
+            </button>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ========================================================================= -->
     <!-- LIVE PROCESS DASHBOARD -->
     <!-- ========================================================================= -->
     <div id="process-dashboard" class="mt-8 bg-slate-900/90 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-6">
@@ -1431,7 +2263,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <span id="stat-percentage" class="text-emerald-400 font-bold text-sm">0.0%</span>
         </div>
         <div class="h-3.5 w-full bg-slate-950 rounded-full overflow-hidden p-0.5 border border-slate-800">
-          <div id="progress-bar-fill" class="h-full bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-400 rounded-full transition-all duration-300 w-0"></div>
+          <div id="progress-bar-fill" class="h-full bg-gradient-to-r from-emerald-500 via-teal-400 to-indigo-500 rounded-full transition-all duration-300 w-0"></div>
         </div>
       </div>
 
@@ -1519,35 +2351,63 @@ HTML_PAGE = """<!DOCTYPE html>
     let pickerSelectedPath = '';
 
     window.addEventListener('DOMContentLoaded', () => {
-      const savedBackupToken = localStorage.getItem('vercel_blob_token_backup');
-      const savedRestoreToken = localStorage.getItem('vercel_blob_token_restore');
-      if (savedBackupToken) document.getElementById('backup-token').value = savedBackupToken;
-      if (savedRestoreToken) document.getElementById('restore-token').value = savedRestoreToken;
-
+      // Restore saved credentials from localStorage
+      loadSavedSettings();
+      onBackupProviderChange();
+      onRestoreProviderChange();
+      onMigrateProviderChange();
       onBackupModeChange();
       refreshBackupsList();
       initSSE();
     });
 
+    function loadSavedSettings() {
+      const get = (k, id) => {
+        const v = localStorage.getItem(k);
+        if (v && document.getElementById(id)) document.getElementById(id).value = v;
+      };
+      get('vercel_blob_token_backup', 'backup-token');
+      get('vercel_blob_token_restore', 'restore-token');
+      get('s3_backup_endpoint', 'backup-s3-endpoint');
+      get('s3_backup_bucket', 'backup-s3-bucket');
+      get('s3_backup_key', 'backup-s3-key');
+      get('s3_backup_secret', 'backup-s3-secret');
+      get('s3_backup_region', 'backup-s3-region');
+
+      get('s3_restore_endpoint', 'restore-s3-endpoint');
+      get('s3_restore_bucket', 'restore-s3-bucket');
+      get('s3_restore_key', 'restore-s3-key');
+      get('s3_restore_secret', 'restore-s3-secret');
+      get('s3_restore_region', 'restore-s3-region');
+
+      get('migrate_src_token', 'migrate-src-token');
+      get('migrate_src_s3_endpoint', 'migrate-src-s3-endpoint');
+      get('migrate_src_s3_bucket', 'migrate-src-s3-bucket');
+      get('migrate_src_s3_key', 'migrate-src-s3-key');
+      get('migrate_src_s3_secret', 'migrate-src-s3-secret');
+
+      get('migrate_dst_token', 'migrate-dst-token');
+      get('migrate_dst_s3_endpoint', 'migrate-dst-s3-endpoint');
+      get('migrate_dst_s3_bucket', 'migrate-dst-s3-bucket');
+      get('migrate_dst_s3_key', 'migrate-dst-s3-key');
+      get('migrate_dst_s3_secret', 'migrate-dst-s3-secret');
+    }
+
     function switchTab(tab) {
       currentTab = tab;
-      const backupTab = document.getElementById('tab-backup');
-      const restoreTab = document.getElementById('tab-restore');
-      const backupBtn = document.getElementById('tab-btn-backup');
-      const restoreBtn = document.getElementById('tab-btn-restore');
-
-      if (tab === 'backup') {
-        backupTab.classList.remove('hidden');
-        restoreTab.classList.add('hidden');
-        backupBtn.className = 'flex items-center gap-2 px-4 py-1.5 rounded-lg transition-all duration-200 bg-emerald-500 text-slate-950 font-semibold shadow-md shadow-emerald-500/20';
-        restoreBtn.className = 'flex items-center gap-2 px-4 py-1.5 rounded-lg transition-all duration-200 text-slate-400 hover:text-slate-200';
-      } else {
-        backupTab.classList.add('hidden');
-        restoreTab.classList.remove('hidden');
-        restoreBtn.className = 'flex items-center gap-2 px-4 py-1.5 rounded-lg transition-all duration-200 bg-teal-500 text-slate-950 font-semibold shadow-md shadow-teal-500/20';
-        backupBtn.className = 'flex items-center gap-2 px-4 py-1.5 rounded-lg transition-all duration-200 text-slate-400 hover:text-slate-200';
-        refreshBackupsList();
-      }
+      ['backup', 'restore', 'migrate'].forEach(t => {
+        const view = document.getElementById(`tab-${t}`);
+        const btn = document.getElementById(`tab-btn-${t}`);
+        if (t === tab) {
+          view.classList.remove('hidden');
+          const color = t === 'backup' ? 'bg-emerald-500' : (t === 'restore' ? 'bg-teal-500' : 'bg-indigo-500');
+          btn.className = `flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-lg transition-all duration-200 ${color} text-slate-950 font-semibold shadow-md text-xs sm:text-sm`;
+        } else {
+          view.classList.add('hidden');
+          btn.className = 'flex items-center gap-2 px-3 sm:px-4 py-1.5 rounded-lg transition-all duration-200 text-slate-400 hover:text-slate-200 text-xs sm:text-sm';
+        }
+      });
+      if (tab === 'restore') refreshBackupsList();
     }
 
     function togglePassword(inputId) {
@@ -1555,30 +2415,55 @@ HTML_PAGE = """<!DOCTYPE html>
       input.type = input.type === 'password' ? 'text' : 'password';
     }
 
+    function onBackupProviderChange() {
+      const p = document.querySelector('input[name="backup-provider"]:checked').value;
+      document.getElementById('backup-vercel-form').classList.toggle('hidden', p !== 'vercel');
+      document.getElementById('backup-s3-form').classList.toggle('hidden', p !== 's3');
+      onBackupModeChange();
+    }
+
+    function onRestoreProviderChange() {
+      const p = document.querySelector('input[name="restore-provider"]:checked').value;
+      document.getElementById('restore-vercel-form').classList.toggle('hidden', p !== 'vercel');
+      document.getElementById('restore-s3-form').classList.toggle('hidden', p !== 's3');
+      document.getElementById('restore-suffix-container').classList.toggle('hidden', p !== 'vercel');
+    }
+
+    function onMigrateProviderChange() {
+      const srcP = document.querySelector('input[name="migrate-src-provider"]:checked').value;
+      const dstP = document.querySelector('input[name="migrate-dst-provider"]:checked').value;
+      document.getElementById('migrate-src-vercel-box').classList.toggle('hidden', srcP !== 'vercel');
+      document.getElementById('migrate-src-s3-box').classList.toggle('hidden', srcP !== 's3');
+      document.getElementById('migrate-dst-s3-box').classList.toggle('hidden', dstP !== 's3');
+      document.getElementById('migrate-dst-vercel-box').classList.toggle('hidden', dstP !== 'vercel');
+    }
+
     function onBackupModeChange() {
       const mode = document.querySelector('input[name="backup-mode"]:checked').value;
+      const provider = document.querySelector('input[name="backup-provider"]:checked').value;
+      const prefix = provider === 's3' ? 'railway_s3' : 'vercel_blob';
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
       const ts = `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
       
       const input = document.getElementById('backup-output-path');
       if (mode === 'zip') {
-        input.value = `./backups/vercel_blob_backup_${ts}.zip`;
+        input.value = `./backups/${prefix}_backup_${ts}.zip`;
       } else if (mode === 'files') {
-        input.value = `./backups/blob_files_${ts}`;
+        input.value = `./backups/${prefix}_files_${ts}`;
       } else {
-        input.value = `./backups/blob_backup_${ts}`;
+        input.value = `./backups/${prefix}_backup_${ts}`;
       }
     }
 
-    async function testToken(tab) {
+    async function testVercelToken(tab) {
       const inputId = tab === 'backup' ? 'backup-token' : 'restore-token';
-      const statusId = tab === 'backup' ? 'backup-token-status' : 'restore-token-status';
+      const statusId = tab === 'backup' ? 'backup-auth-status' : 'restore-auth-status';
       const spinId = tab === 'backup' ? 'backup-test-spin' : 'restore-test-spin';
       const token = document.getElementById(inputId).value.trim();
 
       if (!token) {
-        alert('Please enter a token first.');
+        alert('Please enter a Vercel Blob token first.');
         return;
       }
 
@@ -1611,11 +2496,58 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
-    function copyBackupTokenToRestore() {
-      const t = document.getElementById('backup-token').value;
-      if (t) {
-        document.getElementById('restore-token').value = t;
-        testToken('restore');
+    async function testS3Credentials(tab) {
+      const prefix = tab === 'backup' ? 'backup-s3' : 'restore-s3';
+      const statusId = tab === 'backup' ? 'backup-auth-status' : 'restore-auth-status';
+      const spinId = tab === 'backup' ? 'backup-s3-test-spin' : 'restore-s3-test-spin';
+
+      const endpoint = document.getElementById(`${prefix}-endpoint`).value.trim();
+      const bucket = document.getElementById(`${prefix}-bucket`).value.trim();
+      const key = document.getElementById(`${prefix}-key`).value.trim();
+      const secret = document.getElementById(`${prefix}-secret`).value.trim();
+      const region = document.getElementById(`${prefix}-region`).value.trim() || 'auto';
+
+      if (!endpoint || !bucket || !key || !secret) {
+        alert('Please fill in Endpoint, Bucket Name, Access Key, and Secret Key.');
+        return;
+      }
+
+      document.getElementById(spinId).classList.remove('hidden');
+      const statusBadge = document.getElementById(statusId);
+      statusBadge.innerText = 'Verifying S3...';
+      statusBadge.className = 'text-xs font-mono px-2.5 py-1 rounded-full bg-yellow-500/20 text-yellow-300 border border-yellow-500/30';
+
+      try {
+        const res = await fetch('/api/s3/verify', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            endpoint_url: endpoint,
+            bucket_name: bucket,
+            access_key_id: key,
+            secret_access_key: secret,
+            region: region
+          })
+        });
+        const data = await res.json();
+        if (data.valid) {
+          statusBadge.innerText = `✅ Connected to '${data.bucket}'`;
+          statusBadge.className = 'text-xs font-mono px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+          localStorage.setItem(`s3_${tab}_endpoint`, endpoint);
+          localStorage.setItem(`s3_${tab}_bucket`, bucket);
+          localStorage.setItem(`s3_${tab}_key`, key);
+          localStorage.setItem(`s3_${tab}_secret`, secret);
+          localStorage.setItem(`s3_${tab}_region`, region);
+        } else {
+          statusBadge.innerText = '❌ S3 Error';
+          statusBadge.className = 'text-xs font-mono px-2.5 py-1 rounded-full bg-red-500/20 text-red-300 border border-red-500/30';
+          alert('S3 Error: ' + (data.error || 'Connection failed'));
+        }
+      } catch (err) {
+        statusBadge.innerText = '⚠️ S3 Connection Error';
+        statusBadge.className = 'text-xs font-mono px-2.5 py-1 rounded-full bg-red-500/20 text-red-300 border border-red-500/30';
+      } finally {
+        document.getElementById(spinId).classList.add('hidden');
       }
     }
 
@@ -1665,13 +2597,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function startBackup() {
-      const token = document.getElementById('backup-token').value.trim();
-      if (!token) {
-        alert('Please enter your Vercel Blob Token.');
-        return;
-      }
-      localStorage.setItem('vercel_blob_token_backup', token);
-
+      const provider = document.querySelector('input[name="backup-provider"]:checked').value;
       const mode = document.querySelector('input[name="backup-mode"]:checked').value;
       const outputPath = document.getElementById('backup-output-path').value.trim();
       const concurrency = parseInt(document.getElementById('backup-concurrency').value, 10);
@@ -1680,7 +2606,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const dryRun = document.getElementById('backup-dryrun').checked;
 
       const payload = {
-        token,
+        provider,
         mode,
         output_dir: mode !== 'zip' ? outputPath : null,
         output_zip: mode !== 'files' ? outputPath : null,
@@ -1689,6 +2615,28 @@ HTML_PAGE = """<!DOCTYPE html>
         skip_existing: skipExisting,
         dry_run: dryRun,
       };
+
+      if (provider === 'vercel') {
+        const token = document.getElementById('backup-token').value.trim();
+        if (!token) { alert('Please enter your Vercel Blob Token.'); return; }
+        payload.token = token;
+        localStorage.setItem('vercel_blob_token_backup', token);
+      } else {
+        const endpoint = document.getElementById('backup-s3-endpoint').value.trim();
+        const bucket = document.getElementById('backup-s3-bucket').value.trim();
+        const key = document.getElementById('backup-s3-key').value.trim();
+        const secret = document.getElementById('backup-s3-secret').value.trim();
+        const region = document.getElementById('backup-s3-region').value.trim() || 'auto';
+        if (!endpoint || !bucket || !key || !secret) {
+          alert('Please fill all S3/Railway connection details.'); return;
+        }
+        payload.s3_config = { endpoint_url: endpoint, bucket_name: bucket, access_key_id: key, secret_access_key: secret, region };
+        localStorage.setItem('s3_backup_endpoint', endpoint);
+        localStorage.setItem('s3_backup_bucket', bucket);
+        localStorage.setItem('s3_backup_key', key);
+        localStorage.setItem('s3_backup_secret', secret);
+        localStorage.setItem('s3_backup_region', region);
+      }
 
       try {
         const res = await fetch('/api/backup/start', {
@@ -1704,13 +2652,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function startRestore() {
-      const token = document.getElementById('restore-token').value.trim();
-      if (!token) {
-        alert('Please enter your Destination Vercel Blob Token.');
-        return;
-      }
-      localStorage.setItem('vercel_blob_token_restore', token);
-
+      const provider = document.querySelector('input[name="restore-provider"]:checked').value;
       const source = document.getElementById('restore-source-path').value.trim();
       if (!source) {
         alert('Please select or specify a backup source.');
@@ -1719,7 +2661,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
       const cleanTarget = document.getElementById('restore-clean').checked;
       if (cleanTarget) {
-        const confirm1 = confirm('⚠️ CRITICAL WARNING: You selected "Wipe destination store first".\\n\\nThis will PERMANENTLY DELETE all existing blobs before restoring!\\n\\nDo you wish to proceed?');
+        const confirm1 = confirm('⚠️ CRITICAL WARNING: You selected "Wipe destination store first".\\n\\nThis will PERMANENTLY DELETE all existing files before restoring!\\n\\nDo you wish to proceed?');
         if (!confirm1) return;
       }
 
@@ -1731,7 +2673,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const dryRun = document.getElementById('restore-dryrun').checked;
 
       const payload = {
-        token,
+        dest_provider: provider,
         source,
         concurrency,
         target_prefix: targetPrefix,
@@ -1742,6 +2684,28 @@ HTML_PAGE = """<!DOCTYPE html>
         dry_run: dryRun,
       };
 
+      if (provider === 'vercel') {
+        const token = document.getElementById('restore-token').value.trim();
+        if (!token) { alert('Please enter your Destination Vercel Blob Token.'); return; }
+        payload.token = token;
+        localStorage.setItem('vercel_blob_token_restore', token);
+      } else {
+        const endpoint = document.getElementById('restore-s3-endpoint').value.trim();
+        const bucket = document.getElementById('restore-s3-bucket').value.trim();
+        const key = document.getElementById('restore-s3-key').value.trim();
+        const secret = document.getElementById('restore-s3-secret').value.trim();
+        const region = document.getElementById('restore-s3-region').value.trim() || 'auto';
+        if (!endpoint || !bucket || !key || !secret) {
+          alert('Please fill all destination S3 details.'); return;
+        }
+        payload.s3_config = { endpoint_url: endpoint, bucket_name: bucket, access_key_id: key, secret_access_key: secret, region };
+        localStorage.setItem('s3_restore_endpoint', endpoint);
+        localStorage.setItem('s3_restore_bucket', bucket);
+        localStorage.setItem('s3_restore_key', key);
+        localStorage.setItem('s3_restore_secret', secret);
+        localStorage.setItem('s3_restore_region', region);
+      }
+
       try {
         const res = await fetch('/api/restore/start', {
           method: 'POST',
@@ -1750,6 +2714,76 @@ HTML_PAGE = """<!DOCTYPE html>
         });
         const data = await res.json();
         if (!data.success) alert('Failed to start: ' + (data.error || 'Unknown error'));
+      } catch (err) {
+        alert('Error: ' + err);
+      }
+    }
+
+    async function startMigration() {
+      const srcProvider = document.querySelector('input[name="migrate-src-provider"]:checked').value;
+      const dstProvider = document.querySelector('input[name="migrate-dst-provider"]:checked').value;
+      
+      const cleanTarget = document.getElementById('migrate-clean').checked;
+      if (cleanTarget) {
+        const confirm1 = confirm('⚠️ WARNING: You selected "Wipe Target First". This will delete existing files in target destination! Continue?');
+        if (!confirm1) return;
+      }
+
+      const payload = {
+        source_provider: srcProvider,
+        dest_provider: dstProvider,
+        concurrency: parseInt(document.getElementById('migrate-concurrency').value, 10),
+        target_prefix: document.getElementById('migrate-target-prefix').value.trim() || null,
+        filter_prefix: document.getElementById('migrate-filter-prefix').value.trim() || null,
+        skip_existing: document.getElementById('migrate-skip').checked,
+        clean_target: cleanTarget,
+        dry_run: document.getElementById('migrate-dryrun').checked,
+      };
+
+      if (srcProvider === 'vercel') {
+        const token = document.getElementById('migrate-src-token').value.trim();
+        if (!token) { alert('Please enter Source Vercel Token.'); return; }
+        payload.source_token = token;
+        localStorage.setItem('migrate_src_token', token);
+      } else {
+        const endpoint = document.getElementById('migrate-src-s3-endpoint').value.trim();
+        const bucket = document.getElementById('migrate-src-s3-bucket').value.trim();
+        const key = document.getElementById('migrate-src-s3-key').value.trim();
+        const secret = document.getElementById('migrate-src-s3-secret').value.trim();
+        if (!endpoint || !bucket || !key || !secret) { alert('Please fill all Source S3 fields.'); return; }
+        payload.source_s3_config = { endpoint_url: endpoint, bucket_name: bucket, access_key_id: key, secret_access_key: secret, region: 'auto' };
+        localStorage.setItem('migrate_src_s3_endpoint', endpoint);
+        localStorage.setItem('migrate_src_s3_bucket', bucket);
+        localStorage.setItem('migrate_src_s3_key', key);
+        localStorage.setItem('migrate_src_s3_secret', secret);
+      }
+
+      if (dstProvider === 'vercel') {
+        const token = document.getElementById('migrate-dst-token').value.trim();
+        if (!token) { alert('Please enter Destination Vercel Token.'); return; }
+        payload.dest_token = token;
+        localStorage.setItem('migrate_dst_token', token);
+      } else {
+        const endpoint = document.getElementById('migrate-dst-s3-endpoint').value.trim();
+        const bucket = document.getElementById('migrate-dst-s3-bucket').value.trim();
+        const key = document.getElementById('migrate-dst-s3-key').value.trim();
+        const secret = document.getElementById('migrate-dst-s3-secret').value.trim();
+        if (!endpoint || !bucket || !key || !secret) { alert('Please fill all Destination S3 fields.'); return; }
+        payload.dest_s3_config = { endpoint_url: endpoint, bucket_name: bucket, access_key_id: key, secret_access_key: secret, region: 'auto' };
+        localStorage.setItem('migrate_dst_s3_endpoint', endpoint);
+        localStorage.setItem('migrate_dst_s3_bucket', bucket);
+        localStorage.setItem('migrate_dst_s3_key', key);
+        localStorage.setItem('migrate_dst_s3_secret', secret);
+      }
+
+      try {
+        const res = await fetch('/api/migrate/start', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!data.success) alert('Failed to start migration: ' + (data.error || 'Unknown error'));
       } catch (err) {
         alert('Error: ' + err);
       }
@@ -1784,6 +2818,8 @@ HTML_PAGE = """<!DOCTYPE html>
       const backupCancelBtn = document.getElementById('backup-cancel-btn');
       const restoreStartBtn = document.getElementById('restore-start-btn');
       const restoreCancelBtn = document.getElementById('restore-cancel-btn');
+      const migrateStartBtn = document.getElementById('migrate-start-btn');
+      const migrateCancelBtn = document.getElementById('migrate-cancel-btn');
 
       if (event.type === 'status') {
         taskBadge.innerText = event.status.toUpperCase();
@@ -1794,6 +2830,8 @@ HTML_PAGE = """<!DOCTYPE html>
           backupCancelBtn.classList.remove('hidden');
           restoreStartBtn.classList.add('opacity-50', 'pointer-events-none');
           restoreCancelBtn.classList.remove('hidden');
+          migrateStartBtn.classList.add('opacity-50', 'pointer-events-none');
+          migrateCancelBtn.classList.remove('hidden');
         } else {
           statusDot.className = 'h-3 w-3 rounded-full bg-slate-600';
           taskBadge.className = 'text-xs font-mono px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700';
@@ -1801,6 +2839,8 @@ HTML_PAGE = """<!DOCTYPE html>
           backupCancelBtn.classList.add('hidden');
           restoreStartBtn.classList.remove('opacity-50', 'pointer-events-none');
           restoreCancelBtn.classList.add('hidden');
+          migrateStartBtn.classList.remove('opacity-50', 'pointer-events-none');
+          migrateCancelBtn.classList.add('hidden');
         }
       }
 
@@ -1837,6 +2877,8 @@ HTML_PAGE = """<!DOCTYPE html>
         backupCancelBtn.classList.add('hidden');
         restoreStartBtn.classList.remove('opacity-50', 'pointer-events-none');
         restoreCancelBtn.classList.add('hidden');
+        migrateStartBtn.classList.remove('opacity-50', 'pointer-events-none');
+        migrateCancelBtn.classList.add('hidden');
       }
     }
 
@@ -2101,15 +3143,34 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(client.test_connection())
             return
 
+        if path == "/api/s3/verify":
+            endpoint = data.get("endpoint_url", "").strip()
+            bucket = data.get("bucket_name", "").strip()
+            key = data.get("access_key_id", "").strip()
+            secret = data.get("secret_access_key", "").strip()
+            region = data.get("region", "auto").strip() or "auto"
+            if not endpoint or not bucket or not key or not secret:
+                self.send_json({"valid": False, "error": "Missing required S3 credentials"})
+                return
+            client = S3Client(endpoint_url=endpoint, access_key_id=key, secret_access_key=secret, bucket_name=bucket, region=region)
+            self.send_json(client.test_connection())
+            return
+
         if path == "/api/task/cancel":
             task_mgr.cancel_current_task()
             self.send_json({"success": True})
             return
 
         if path == "/api/backup/start":
-            token = data.get("token", "").strip()
-            if not token:
-                self.send_json({"success": False, "error": "Token is required"}, 400)
+            provider = data.get("provider", "vercel")
+            token = data.get("token", "").strip() if provider == "vercel" else None
+            s3_config = data.get("s3_config") if provider == "s3" else None
+
+            if provider == "vercel" and not token:
+                self.send_json({"success": False, "error": "Vercel Token is required"}, 400)
+                return
+            if provider == "s3" and not s3_config:
+                self.send_json({"success": False, "error": "S3 Configuration is required"}, 400)
                 return
 
             if not task_mgr.start_task("backup"):
@@ -2119,7 +3180,9 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
             def run_backup_worker():
                 try:
                     res = perform_backup(
+                        provider=provider,
                         token=token,
+                        s3_config=s3_config,
                         mode=data.get("mode", "zip"),
                         output_dir=data.get("output_dir"),
                         output_zip=data.get("output_zip"),
@@ -2142,10 +3205,20 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/restore/start":
-            token = data.get("token", "").strip()
+            dest_provider = data.get("dest_provider", "vercel")
+            token = data.get("token", "").strip() if dest_provider == "vercel" else None
+            s3_config = data.get("s3_config") if dest_provider == "s3" else None
             source = data.get("source", "").strip()
-            if not token or not source:
-                self.send_json({"success": False, "error": "Token and Source are required"}, 400)
+
+            if not source:
+                self.send_json({"success": False, "error": "Source path is required"}, 400)
+                return
+
+            if dest_provider == "vercel" and not token:
+                self.send_json({"success": False, "error": "Destination Vercel Token is required"}, 400)
+                return
+            if dest_provider == "s3" and not s3_config:
+                self.send_json({"success": False, "error": "Destination S3 Configuration is required"}, 400)
                 return
 
             if not task_mgr.start_task("restore"):
@@ -2155,7 +3228,9 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
             def run_restore_worker():
                 try:
                     res = perform_restore(
+                        dest_provider=dest_provider,
                         token=token,
+                        s3_config=s3_config,
                         source=source,
                         concurrency=data.get("concurrency", 8),
                         target_prefix=data.get("target_prefix"),
@@ -2178,6 +3253,43 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"success": True})
             return
 
+        if path == "/api/migrate/start":
+            source_provider = data.get("source_provider", "vercel")
+            dest_provider = data.get("dest_provider", "s3")
+
+            if not task_mgr.start_task("migrate"):
+                self.send_json({"success": False, "error": "Another task is already running"}, 409)
+                return
+
+            def run_migrate_worker():
+                try:
+                    res = perform_migration(
+                        source_provider=source_provider,
+                        source_token=data.get("source_token"),
+                        source_s3_config=data.get("source_s3_config"),
+                        dest_provider=dest_provider,
+                        dest_token=data.get("dest_token"),
+                        dest_s3_config=data.get("dest_s3_config"),
+                        concurrency=data.get("concurrency", 8),
+                        target_prefix=data.get("target_prefix"),
+                        filter_prefix=data.get("filter_prefix"),
+                        skip_existing=data.get("skip_existing", True),
+                        clean_target=data.get("clean_target", False),
+                        dry_run=data.get("dry_run", False),
+                        progress_callback=task_mgr.update_stats,
+                        log_callback=task_mgr.add_log,
+                        cancel_event=task_mgr.cancel_event,
+                    )
+                    task_mgr.finish_task(res.get("success", False), result=res, error=res.get("error"))
+                except Exception as e:
+                    task_mgr.add_log(f"Fatal error: {e}", "error")
+                    task_mgr.finish_task(False, error=str(e))
+
+            t = threading.Thread(target=run_migrate_worker, daemon=True)
+            t.start()
+            self.send_json({"success": True})
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -2196,14 +3308,15 @@ def start_server(port: int = PORT, host: str = DEFAULT_HOST, open_browser: bool 
         sys.exit(1)
 
     url = f"http://{host}:{actual_port}"
-    print("=" * 68)
-    print("  🚀 VERCEL BLOB STUDIO (WEB UI)")
-    print("=" * 68)
+    print("=" * 72)
+    print("  🚀 VERCEL BLOB & RAILWAY S3 STUDIO (WEB UI)")
+    print("=" * 72)
     print(f"🌐 Dashboard URL : {url}")
-    print("✨ Features      : Backup Tab, Restore Tab, Live Progress,")
-    print("                   Local Directory Browser, Token Validator.")
+    print("✨ Features      : Backup Tab, Restore Tab, Direct Cloud Migration,")
+    print("                   Railway S3 / Tigris Support, Vercel Blob API,")
+    print("                   Local Directory Browser, Live Telemetry Monitor.")
     print("🛑 To Stop       : Press Ctrl + C in this terminal.")
-    print("=" * 68)
+    print("=" * 72)
 
     if open_browser:
         def _open():
@@ -2219,7 +3332,7 @@ def start_server(port: int = PORT, host: str = DEFAULT_HOST, open_browser: bool 
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Start Vercel Blob Studio Web UI")
+    parser = argparse.ArgumentParser(description="Start Storage Studio Web UI")
     parser.add_argument("--port", "-p", type=int, default=PORT, help=f"Server port (default: {PORT})")
     parser.add_argument("--host", "-H", type=str, default=DEFAULT_HOST, help=f"Server host (default: {DEFAULT_HOST})")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open browser")

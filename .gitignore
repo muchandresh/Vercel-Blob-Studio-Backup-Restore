@@ -1,6 +1,5 @@
-.vercel
-.env*
-backups/
-downloaded_blobs/
-*.zip
-*.tmp.*
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+backups/vercel_blob_backup_20260826_144707.zip

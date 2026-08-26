@@ -1,6 +1,6 @@
-# 🗄️ Vercel Blob Studio (Web UI)
+# 🗄️ Storage Studio (Web UI) &bull; Vercel Blob &amp; Railway S3
 
-A modern, standalone, zero-dependency web dashboard for **Backing up** and **Restoring** Vercel Blob Storage.
+A modern, standalone, zero-dependency web dashboard for **Backing up**, **Restoring**, and **Migrating** between **Vercel Blob Storage** and **Railway Bucket (S3-Compatible Object Storage)**.
 
 ---
 
@@ -16,34 +16,66 @@ Launch the dashboard in your default browser with:
 python3 app.py
 ```
 
-The app will start at **`http://localhost:5000`**.
+The app will start at **`http://localhost:5000`** with zero external dependencies (pure Python 3 standard library).
 
 ---
 
-## ✨ Features & Interface
+## ✨ Features & Capabilities
 
 ### 1. 📦 Backup Tab
-- **Direct Token Input & Validation**: Enter/paste your Vercel Blob Read/Write token directly in the UI. Click **"Test Token"** to verify connection instantly.
-- **Format Options**:
-  - 🗜️ **Single ZIP Archive** (`.zip` with manifest.json)
-  - 📁 **Individual Files** (Extracted directory tree)
-  - 🗂️ **Both** (Folder + ZIP archive)
-- **Save Location Selector**: Click **"Browse..."** to visually choose where to save the backup on your computer.
-- **Advanced Options**: Parallel worker threads (1–32), prefix/subfolder filter, incremental sync toggle (skip unchanged files), and dry-run simulation.
+* **Multi-Provider Support**: Choose between **Vercel Blob** and **Railway Bucket (S3)**.
+* **Instant Connection Testing**: Validate Vercel tokens or Railway S3 credentials with one click.
+* **Format Options**:
+  * 🗜️ **Single ZIP Archive** (`.zip` with manifest metadata)
+  * 📁 **Individual Files** (Extracted folder directory tree)
+  * 🗂️ **Both** (Folder + ZIP archive)
+* **Visual Path Selector**: Click **"Browse..."** to choose destination folders on your system.
+* **Advanced Controls**: Concurrency threads (1–32), prefix/subfolder filtering, incremental sync (skip unchanged files), and dry-run simulation.
 
 ---
 
 ### 2. ♻️ Restore Tab
-- **Destination Token**: Enter target store token.
-- **Detected Backups**: Shows all backups found on your system in an interactive card list — click any card to select.
-- **Custom Location / Browse**: Pick any `.zip` file or folder on your system.
-- **Restore Settings**: Target subfolder prefix, concurrency threads, safe resume (skip identical files), random suffix toggle, and optional clean store wipe.
+* **Multi-Destination Support**: Restore backups into either **Vercel Blob** or **Railway S3 Bucket**.
+* **Detected Backups List**: Automatically scans and displays local backups with file counts and sizes.
+* **Restore Controls**:
+  * Target subfolder prefix prepending
+  * Filter source files by prefix
+  * Safe resume (skips already identical files in remote store)
+  * Random hash suffix toggle (for Vercel Blob)
+  * Safe store clean/wipe before restoration (with confirmation modal)
+  * Dry-run simulation
 
 ---
 
-### 3. 📊 Live Process Monitor
-- **Real-Time Progress Bar** (% completed).
-- **Metric Cards**: Transferred data (`MB / Total MB`), Files count, Live transfer speed (`MB/s`), and Dynamic ETA.
-- **Current File Indicator**: Real-time ticker showing the active asset being downloaded/uploaded.
-- **Live Terminal Console**: Color-coded logs with auto-scroll and clear features.
-- **Cancel Button**: Abort any running operation immediately.
+### 3. 🚀 Direct Cloud-to-Cloud Migration Tab
+* **No Local Disk Space Required**: Stream files directly in memory between cloud stores!
+* **Supported Migration Paths**:
+  * ▲ **Vercel Blob ➔ Railway Bucket (S3)**
+  * 🚂 **Railway Bucket (S3) ➔ Vercel Blob**
+  * 🔄 **Railway S3 ➔ Railway S3** (Clone staging to production)
+* **Resume & Filtering**: Skip existing files, apply subfolder transformations, and monitor live progress.
+
+---
+
+### 4. 📊 Live Process Monitor
+* **Real-Time Progress Bar** with completion percentage.
+* **Live Telemetry Cards**: Transferred data (`MB / Total MB`), processed files count, bandwidth speed (`MB/s`), and dynamic ETA.
+* **Active File Ticker**: Displays the exact file currently being transferred.
+* **Integrated Terminal Console**: Color-coded logs with auto-scroll and clear functionality.
+* **Cancel Button**: Safe instant abort for any running background worker.
+
+---
+
+## 🚂 Railway S3 Bucket Configuration
+
+To connect to your Railway S3 Bucket, use the environment variables provided in your Railway project dashboard:
+
+| Field | Railway Environment Variable | Example |
+| :--- | :--- | :--- |
+| **Endpoint URL** | `AWS_ENDPOINT_URL_S3` | `https://storage.railway.app` or `https://fly.storage.tigris.dev` |
+| **Bucket Name** | `BUCKET_NAME` | `my-railway-bucket` |
+| **Access Key ID** | `AWS_ACCESS_KEY_ID` | `tid_...` |
+| **Secret Access Key** | `AWS_SECRET_ACCESS_KEY` | `tsec_...` |
+| **Region** | `AWS_REGION` | `auto` (or `us-east-1`) |
+
+Credentials are automatically saved in your browser (`localStorage`) for quick access.
