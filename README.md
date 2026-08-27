@@ -22,7 +22,21 @@ The app will start at **`http://localhost:5000`** with zero external dependencie
 
 ## ✨ Features & Capabilities
 
-### 1. 📦 Backup Tab
+### 1. 🚀 Direct Cloud-to-Cloud Migration Tab
+* **In-Memory Cloud Pipeline**: Stream assets directly between clouds without storing temporary files on local disk.
+* **Supported Routes**:
+  * ▲ **Vercel Blob ➔ Railway Bucket (S3)**
+  * 🚂 **Railway Bucket (S3) ➔ Vercel Blob**
+  * 🔄 **Railway S3 ➔ Railway S3** (Sync between staging & production buckets)
+* **🔄 Configurable Sync Strategies**:
+  * 🌟 **Smart Sync (Incremental)**: Compares destination catalog and only transfers **new files** or **modified files** (different sizes). Completely skips identical files already up-to-date in destination.
+  * ⏭️ **Skip If Present**: Never overwrites existing destination paths.
+  * 🔁 **Overwrite Everything**: Force re-transfers all files.
+* **Pre-Migration Dry Run**: Full breakdown of files to transfer, update, or skip before executing.
+
+---
+
+### 2. 📦 Backup Tab
 * **Multi-Provider Support**: Choose between **Vercel Blob** and **Railway Bucket (S3)**.
 * **Instant Connection Testing**: Validate Vercel tokens or Railway S3 credentials with one click.
 * **Format Options**:
@@ -30,39 +44,29 @@ The app will start at **`http://localhost:5000`** with zero external dependencie
   * 📁 **Individual Files** (Extracted folder directory tree)
   * 🗂️ **Both** (Folder + ZIP archive)
 * **Visual Path Selector**: Click **"Browse..."** to choose destination folders on your system.
-* **Advanced Controls**: Concurrency threads (1–32), prefix/subfolder filtering, incremental sync (skip unchanged files), and dry-run simulation.
+* **Incremental Backup**: Skip unchanged local files so only new/modified remote assets are downloaded.
 
 ---
 
-### 2. ♻️ Restore Tab
-* **Multi-Destination Support**: Restore backups into either **Vercel Blob** or **Railway S3 Bucket**.
+### 3. ♻️ Restore Tab
+* **Multi-Destination Support**: Restore local backups into either **Vercel Blob** or **Railway S3 Bucket**.
 * **Detected Backups List**: Automatically scans and displays local backups with file counts and sizes.
 * **Restore Controls**:
   * Target subfolder prefix prepending
   * Filter source files by prefix
-  * Safe resume (skips already identical files in remote store)
+  * Smart incremental resume (skips already identical files in remote store)
   * Random hash suffix toggle (for Vercel Blob)
-  * Safe store clean/wipe before restoration (with confirmation modal)
+  * Optional clean store wipe before restoration
   * Dry-run simulation
-
----
-
-### 3. 🚀 Direct Cloud-to-Cloud Migration Tab
-* **No Local Disk Space Required**: Stream files directly in memory between cloud stores!
-* **Supported Migration Paths**:
-  * ▲ **Vercel Blob ➔ Railway Bucket (S3)**
-  * 🚂 **Railway Bucket (S3) ➔ Vercel Blob**
-  * 🔄 **Railway S3 ➔ Railway S3** (Clone staging to production)
-* **Resume & Filtering**: Skip existing files, apply subfolder transformations, and monitor live progress.
 
 ---
 
 ### 4. 📊 Live Process Monitor
 * **Real-Time Progress Bar** with completion percentage.
-* **Live Telemetry Cards**: Transferred data (`MB / Total MB`), processed files count, bandwidth speed (`MB/s`), and dynamic ETA.
+* **Live Telemetry Cards**: Transferred data (`MB / Total MB`), files status (`completed / total (skipped)`), bandwidth speed (`MB/s`), and dynamic ETA.
 * **Active File Ticker**: Displays the exact file currently being transferred.
 * **Integrated Terminal Console**: Color-coded logs with auto-scroll and clear functionality.
-* **Cancel Button**: Safe instant abort for any running background worker.
+* **Cancel Button**: Instant abort for any running background worker.
 
 ---
 

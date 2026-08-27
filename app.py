@@ -30,7 +30,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 PORT = 5000
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_CONCURRENCY = 8
@@ -469,7 +469,6 @@ class S3Client:
         chunk_size = 500
         for i in range(0, len(keys), chunk_size):
             chunk = keys[i : i + chunk_size]
-            # Try S3 Multi-Object Delete XML
             xml_lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<Delete><Quiet>true</Quiet>']
             for k in chunk:
                 escaped_k = k.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -489,7 +488,6 @@ class S3Client:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     continue
             except Exception:
-                # Fallback to individual DELETE requests
                 for k in chunk:
                     del_url, del_headers = self._sign_request("DELETE", key=k)
                     del_req = urllib.request.Request(del_url, headers=del_headers, method="DELETE")
@@ -519,6 +517,7 @@ class ProcessTracker:
         self.completed_files = 0
         self.completed_bytes = 0
         self.skipped_files = 0
+        self.transferred_files = 0
         self.failed_files = 0
         self.start_time = time.time()
         self.lock = threading.Lock()
@@ -536,6 +535,7 @@ class ProcessTracker:
             elif failed:
                 self.failed_files += 1
             else:
+                self.transferred_files += 1
                 self.completed_files += 1
                 self.completed_bytes += bytes_transferred
             self._render()
@@ -571,6 +571,7 @@ class ProcessTracker:
                     "total_files": self.total_files,
                     "completed_files": self.completed_files,
                     "skipped_files": self.skipped_files,
+                    "transferred_files": self.transferred_files,
                     "failed_files": self.failed_files,
                     "total_bytes": self.total_bytes,
                     "completed_bytes": self.completed_bytes,
@@ -594,7 +595,7 @@ def download_item_to_file(
     base_dir: str,
     provider: str,
     s3_client: Optional[S3Client],
-    skip_existing: bool,
+    skip_mode: str,
     progress: ProcessTracker,
     cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[bool, Optional[str]]:
@@ -605,8 +606,11 @@ def download_item_to_file(
     dest_path = os.path.join(base_dir, pathname)
     expected_size = item.get("size", 0)
 
-    if skip_existing and os.path.isfile(dest_path):
-        if os.path.getsize(dest_path) == expected_size:
+    if os.path.isfile(dest_path):
+        if skip_mode == "always_skip":
+            progress.update(expected_size, skipped=True, filename=pathname)
+            return True, None
+        elif skip_mode == "smart" and os.path.getsize(dest_path) == expected_size:
             progress.update(expected_size, skipped=True, filename=pathname)
             return True, None
 
@@ -753,7 +757,7 @@ def perform_backup(
     concurrency: int = DEFAULT_CONCURRENCY,
     prefix: Optional[str] = None,
     limit: Optional[int] = None,
-    skip_existing: bool = True,
+    skip_mode: str = "smart",
     dry_run: bool = False,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     log_callback: Optional[Callable[[str, str], None]] = None,
@@ -789,6 +793,7 @@ def perform_backup(
     emit_log(f"⚡ Concurrency: {concurrency} workers")
     if prefix:
         emit_log(f"🔍 Prefix Filter: '{prefix}'")
+    emit_log(f"🔄 Sync Strategy: {skip_mode.upper()}")
 
     s3_client = None
     if provider == "s3":
@@ -854,7 +859,7 @@ def perform_backup(
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = {
                 executor.submit(
-                    download_item_to_file, b, output_dir, provider, s3_client, skip_existing, progress, cancel_event
+                    download_item_to_file, b, output_dir, provider, s3_client, skip_mode, progress, cancel_event
                 ): b
                 for b in blobs
             }
@@ -898,7 +903,7 @@ def perform_backup(
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = {
                 executor.submit(
-                    download_item_to_file, b, output_dir, provider, s3_client, skip_existing, progress, cancel_event
+                    download_item_to_file, b, output_dir, provider, s3_client, skip_mode, progress, cancel_event
                 ): b
                 for b in blobs
             }
@@ -928,14 +933,17 @@ def perform_backup(
     else:
         emit_log(f"🎉 Backup successfully completed in {format_seconds(elapsed)}!", "success")
 
-    emit_log(f"📊 Downloaded: {progress.completed_files}/{total_files} files ({format_bytes(progress.completed_bytes)})")
+    emit_log(f"📊 Processed: {progress.completed_files}/{total_files} files ({format_bytes(progress.completed_bytes)})")
     if progress.skipped_files > 0:
-        emit_log(f"⏩ Skipped: {progress.skipped_files} unchanged files")
+        emit_log(f"⏩ Skipped: {progress.skipped_files} up-to-date files")
+    if progress.transferred_files > 0:
+        emit_log(f"📥 Downloaded: {progress.transferred_files} new/updated files")
 
     return {
         "success": len(errors) == 0,
         "total_files": total_files,
         "completed_files": progress.completed_files,
+        "transferred_files": progress.transferred_files,
         "skipped_files": progress.skipped_files,
         "errors": errors,
         "elapsed_seconds": elapsed,
@@ -1142,7 +1150,7 @@ def perform_restore(
     concurrency: int = DEFAULT_CONCURRENCY,
     target_prefix: Optional[str] = None,
     filter_prefix: Optional[str] = None,
-    skip_existing: bool = True,
+    skip_mode: str = "smart",
     add_random_suffix: bool = False,
     clean_target: bool = False,
     limit: Optional[int] = None,
@@ -1168,6 +1176,7 @@ def perform_restore(
         emit_log(f"🎯 Target Prefix: '{target_prefix}'")
     if filter_prefix:
         emit_log(f"🔍 Source Filter: '{filter_prefix}'")
+    emit_log(f"🔄 Sync Strategy: {skip_mode.upper()}")
     if dest_provider == "vercel":
         emit_log(f"🏷️ Random Suffix: {'Enabled' if add_random_suffix else 'Disabled (exact paths)'}")
 
@@ -1190,15 +1199,6 @@ def perform_restore(
     if total_files == 0:
         emit_log("ℹ️ No matching files found to restore.")
         return {"success": True, "total_files": 0, "total_bytes": 0}
-
-    if dry_run:
-        emit_log("🔎 [DRY RUN] Restore preview:")
-        for idx, item in enumerate(items[:10], 1):
-            dest = f"{target_prefix.rstrip('/')}/{item.pathname}" if target_prefix else item.pathname
-            emit_log(f"  {idx:2d}. {dest} ({format_bytes(item.size)}) - {item.content_type}")
-        if total_files > 10:
-            emit_log(f"  ... and {total_files - 10} more files.")
-        return {"success": True, "dry_run": True, "total_files": total_files, "total_bytes": total_bytes}
 
     vercel_client = None
     s3_client = None
@@ -1235,29 +1235,66 @@ def perform_restore(
                 vercel_client.delete_blobs(urls_to_delete)
                 emit_log("✅ Vercel Store cleaned.")
 
-    to_upload = items
-    skipped_count = 0
-    skipped_bytes = 0
+    to_upload = []
+    skipped_items = []
+    updated_items = []
+    new_items = []
 
-    if skip_existing and not clean_target:
-        emit_log(f"🔍 Checking existing {provider_label} catalog for resume / skip...")
+    if skip_mode != "overwrite" and not clean_target:
+        emit_log(f"🔍 Checking existing {provider_label} catalog for incremental sync...")
         existing_map = {}
         if dest_provider == "s3" and s3_client:
             existing_map = s3_client.list_all_objects_dict()
         elif vercel_client:
             existing_map = vercel_client.list_all_blobs_dict()
 
-        filtered_items = []
         for item in items:
             dest = f"{target_prefix.rstrip('/')}/{item.pathname}" if target_prefix else item.pathname
-            if dest in existing_map and existing_map[dest].get("size") == item.size:
-                skipped_count += 1
-                skipped_bytes += item.size
+            if dest in existing_map:
+                dest_size = existing_map[dest].get("size")
+                if skip_mode == "smart":
+                    if dest_size == item.size:
+                        skipped_items.append(item)
+                    else:
+                        updated_items.append(item)
+                        to_upload.append(item)
+                elif skip_mode == "always_skip":
+                    skipped_items.append(item)
             else:
-                filtered_items.append(item)
-        to_upload = filtered_items
-        if skipped_count > 0:
-            emit_log(f"⏩ Found {skipped_count} identical files already in store (skipping).")
+                new_items.append(item)
+                to_upload.append(item)
+
+        if skipped_items:
+            emit_log(f"⏩ Found {len(skipped_items):,} up-to-date files in destination (skipping).")
+        if updated_items:
+            emit_log(f"🔄 Found {len(updated_items):,} modified files to update.")
+        if new_items:
+            emit_log(f"✨ Found {len(new_items):,} new files to upload.")
+    else:
+        to_upload = items
+        new_items = items
+
+    skipped_count = len(skipped_items)
+    skipped_bytes = sum(i.size for i in skipped_items)
+
+    if dry_run:
+        emit_log("🔎 [DRY RUN] Restore Plan Summary:")
+        emit_log(f"  • Total files in backup   : {total_files:,}")
+        emit_log(f"  • Files to be uploaded    : {len(to_upload):,} ({format_bytes(sum(i.size for i in to_upload))})")
+        emit_log(f"  • Up-to-date (skipped)    : {skipped_count:,} ({format_bytes(skipped_bytes)})")
+        for idx, item in enumerate(to_upload[:10], 1):
+            dest = f"{target_prefix.rstrip('/')}/{item.pathname}" if target_prefix else item.pathname
+            tag = "UPDATE" if item in updated_items else "NEW"
+            emit_log(f"  {idx:2d}. [{tag}] {dest} ({format_bytes(item.size)})")
+        if len(to_upload) > 10:
+            emit_log(f"  ... and {len(to_upload) - 10} more files to upload.")
+        return {
+            "success": True,
+            "dry_run": True,
+            "total_files": total_files,
+            "to_upload": len(to_upload),
+            "skipped_files": skipped_count,
+        }
 
     emit_log(f"🚀 Restoring {len(to_upload)} files to {provider_label} ({format_bytes(sum(i.size for i in to_upload))})...")
     start_time = time.time()
@@ -1304,9 +1341,11 @@ def perform_restore(
     else:
         emit_log(f"🎉 Restore successfully completed in {format_seconds(elapsed)}!", "success")
 
-    emit_log(f"📊 Restored: {len(to_upload) - len(errors)}/{total_files} files ({format_bytes(uploaded_bytes)})")
+    emit_log(f"📊 Processed: {len(to_upload) - len(errors) + skipped_count}/{total_files} files ({format_bytes(uploaded_bytes + skipped_bytes)})")
     if skipped_count > 0:
         emit_log(f"⏩ Skipped: {skipped_count} already existing files")
+    if len(to_upload) > 0:
+        emit_log(f"📥 Uploaded: {len(to_upload) - len(errors)} files")
 
     return {
         "success": len(errors) == 0,
@@ -1341,7 +1380,6 @@ def migrate_single_item(
     content_type = item.get("contentType") or mimetypes.guess_type(dest_pathname)[0] or "application/octet-stream"
 
     try:
-        # Fetch from source in memory
         if source_provider == "s3" and source_s3:
             content = source_s3.get_object_bytes(raw_path)
         else:
@@ -1352,7 +1390,6 @@ def migrate_single_item(
         if cancel_event and cancel_event.is_set():
             return False, "Cancelled"
 
-        # Upload to destination
         if dest_provider == "s3" and dest_s3:
             dest_s3.upload_object(key=dest_pathname, content=content, content_type=content_type)
         elif dest_vercel:
@@ -1375,7 +1412,7 @@ def perform_migration(
     concurrency: int = DEFAULT_CONCURRENCY,
     target_prefix: Optional[str] = None,
     filter_prefix: Optional[str] = None,
-    skip_existing: bool = True,
+    skip_mode: str = "smart",
     clean_target: bool = False,
     limit: Optional[int] = None,
     dry_run: bool = False,
@@ -1399,6 +1436,7 @@ def perform_migration(
         emit_log(f"🎯 Target Prefix: '{target_prefix}'")
     if filter_prefix:
         emit_log(f"🔍 Source Filter: '{filter_prefix}'")
+    emit_log(f"🔄 Sync Strategy: {skip_mode.upper()}")
 
     source_vercel = None
     source_s3 = None
@@ -1455,16 +1493,6 @@ def perform_migration(
         emit_log("ℹ️ No items found to migrate.")
         return {"success": True, "total_files": 0, "total_bytes": 0}
 
-    if dry_run:
-        emit_log("🔎 [DRY RUN] Migration preview:")
-        for idx, item in enumerate(items[:10], 1):
-            raw_path = item.get("pathname", "")
-            dest = f"{target_prefix.rstrip('/')}/{raw_path}" if target_prefix else raw_path
-            emit_log(f"  {idx:2d}. {raw_path} ➔ {dest} ({format_bytes(item.get('size', 0))})")
-        if total_files > 10:
-            emit_log(f"  ... and {total_files - 10} more files.")
-        return {"success": True, "dry_run": True, "total_files": total_files, "total_bytes": total_bytes}
-
     if clean_target:
         emit_log(f"🧹 Wiping destination {dst_label} before migration...")
         if dest_provider == "s3" and dest_s3:
@@ -1481,30 +1509,70 @@ def perform_migration(
                 dest_vercel.delete_blobs(urls_to_delete)
         emit_log("✅ Destination cleaned.")
 
-    to_migrate = items
-    skipped_count = 0
-    skipped_bytes = 0
+    to_migrate = []
+    skipped_items = []
+    updated_items = []
+    new_items = []
 
-    if skip_existing and not clean_target:
-        emit_log(f"🔍 Checking existing {dst_label} catalog for resume / skip...")
+    if skip_mode != "overwrite" and not clean_target:
+        emit_log(f"🔍 Checking existing {dst_label} catalog for incremental sync...")
         existing_map = {}
         if dest_provider == "s3" and dest_s3:
             existing_map = dest_s3.list_all_objects_dict()
         elif dest_vercel:
             existing_map = dest_vercel.list_all_blobs_dict()
 
-        filtered_items = []
         for item in items:
             raw_path = item.get("pathname", "")
             dest = f"{target_prefix.rstrip('/')}/{raw_path}" if target_prefix else raw_path
-            if dest in existing_map and existing_map[dest].get("size") == item.get("size"):
-                skipped_count += 1
-                skipped_bytes += item.get("size", 0)
+            src_size = item.get("size", 0)
+
+            if dest in existing_map:
+                dest_size = existing_map[dest].get("size", 0)
+                if skip_mode == "smart":
+                    if dest_size == src_size:
+                        skipped_items.append(item)
+                    else:
+                        updated_items.append(item)
+                        to_migrate.append(item)
+                elif skip_mode == "always_skip":
+                    skipped_items.append(item)
             else:
-                filtered_items.append(item)
-        to_migrate = filtered_items
-        if skipped_count > 0:
-            emit_log(f"⏩ Found {skipped_count} identical files already in destination (skipping).")
+                new_items.append(item)
+                to_migrate.append(item)
+
+        if skipped_items:
+            emit_log(f"⏩ Found {len(skipped_items):,} up-to-date files in destination (skipping).")
+        if updated_items:
+            emit_log(f"🔄 Found {len(updated_items):,} modified files to update.")
+        if new_items:
+            emit_log(f"✨ Found {len(new_items):,} new files to transfer.")
+    else:
+        to_migrate = items
+        new_items = items
+
+    skipped_count = len(skipped_items)
+    skipped_bytes = sum(i.get("size", 0) for i in skipped_items)
+
+    if dry_run:
+        emit_log("🔎 [DRY RUN] Migration Plan Summary:")
+        emit_log(f"  • Total files in source    : {total_files:,}")
+        emit_log(f"  • Files to be transferred  : {len(to_migrate):,} ({format_bytes(sum(i.get('size', 0) for i in to_migrate))})")
+        emit_log(f"  • Up-to-date (skipped)     : {skipped_count:,} ({format_bytes(skipped_bytes)})")
+        for idx, item in enumerate(to_migrate[:10], 1):
+            raw_path = item.get("pathname", "")
+            dest = f"{target_prefix.rstrip('/')}/{raw_path}" if target_prefix else raw_path
+            tag = "UPDATE" if item in updated_items else "NEW"
+            emit_log(f"  {idx:2d}. [{tag}] {raw_path} ➔ {dest} ({format_bytes(item.get('size', 0))})")
+        if len(to_migrate) > 10:
+            emit_log(f"  ... and {len(to_migrate) - 10} more files to transfer.")
+        return {
+            "success": True,
+            "dry_run": True,
+            "total_files": total_files,
+            "to_migrate": len(to_migrate),
+            "skipped_files": skipped_count,
+        }
 
     emit_log(f"🚀 Streaming {len(to_migrate)} files directly to {dst_label}...")
     start_time = time.time()
@@ -1553,7 +1621,12 @@ def perform_migration(
     else:
         emit_log(f"🎉 Direct Migration successfully completed in {format_seconds(elapsed)}!", "success")
 
-    emit_log(f"📊 Transferred: {len(to_migrate) - len(errors)}/{total_files} files ({format_bytes(migrated_bytes)})")
+    emit_log(f"📊 Processed: {len(to_migrate) - len(errors) + skipped_count}/{total_files} files ({format_bytes(migrated_bytes + skipped_bytes)})")
+    if skipped_count > 0:
+        emit_log(f"⏩ Skipped: {skipped_count} up-to-date files")
+    if len(to_migrate) > 0:
+        emit_log(f"📥 Transferred: {len(to_migrate) - len(errors)} files")
+
     return {
         "success": len(errors) == 0,
         "total_files": total_files,
@@ -1589,6 +1662,7 @@ class TaskManager:
             self.stats = {
                 "total_files": 0,
                 "completed_files": 0,
+                "transferred_files": 0,
                 "skipped_files": 0,
                 "failed_files": 0,
                 "total_bytes": 0,
@@ -1891,35 +1965,37 @@ HTML_PAGE = """<!DOCTYPE html>
         <!-- Advanced Options -->
         <details class="group bg-slate-950/40 rounded-xl border border-slate-800/80 p-4 transition">
           <summary class="text-xs font-semibold text-slate-400 uppercase tracking-wider cursor-pointer select-none flex items-center justify-between">
-            <span>⚙️ Advanced Options (Threads, Prefix Filter, Sync)</span>
+            <span>⚙️ Advanced Options (Sync Mode, Threads, Prefix Filter)</span>
             <span class="text-slate-500 group-open:rotate-180 transition-transform">▼</span>
           </summary>
           
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4 pt-4 border-t border-slate-800/80">
             <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Sync Strategy (Skip Existing)</label>
+              <select id="backup-skip-mode" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 focus:ring-emerald-500/50">
+                <option value="smart" selected>🌟 Smart Sync (Skip unchanged files by size)</option>
+                <option value="always_skip">⏭️ Skip If Present (Skip any existing local file)</option>
+                <option value="overwrite">🔁 Overwrite Everything (Re-download all)</option>
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Subfolder / Prefix Filter</label>
+              <input type="text" id="backup-prefix" placeholder="e.g. avatars/ or 2026/" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600">
+            </div>
+
+            <div>
               <label class="block text-xs font-medium text-slate-300 mb-1">Download Worker Threads</label>
-              <div class="flex items-center gap-3">
+              <div class="flex items-center gap-3 pt-1">
                 <input type="range" id="backup-concurrency" min="1" max="32" value="8" class="flex-1 accent-emerald-500" oninput="document.getElementById('backup-conc-val').innerText = this.value">
                 <span id="backup-conc-val" class="font-mono text-sm text-emerald-400 font-bold w-6 text-right">8</span>
               </div>
             </div>
 
-            <div>
-              <label class="block text-xs font-medium text-slate-300 mb-1">Subfolder / Prefix Filter</label>
-              <input type="text" id="backup-prefix" placeholder="e.g. avatars/ or 2026/" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-sm font-mono text-slate-200 placeholder:text-slate-600">
-            </div>
-
-            <div class="flex items-center gap-3 mt-2">
-              <input type="checkbox" id="backup-skip" checked class="h-4 w-4 rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-emerald-500/50">
-              <label for="backup-skip" class="text-xs text-slate-300 select-none">
-                <span class="font-semibold text-slate-200">Skip unchanged files</span> (Incremental sync)
-              </label>
-            </div>
-
-            <div class="flex items-center gap-3 mt-2">
+            <div class="flex items-center gap-3 pt-4">
               <input type="checkbox" id="backup-dryrun" class="h-4 w-4 rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-emerald-500/50">
               <label for="backup-dryrun" class="text-xs text-slate-300 select-none">
-                <span class="font-semibold text-slate-200">Dry Run</span> (Simulate without downloading)
+                <span class="font-semibold text-slate-200">Dry Run</span> (Simulate and analyze without downloading)
               </label>
             </div>
           </div>
@@ -2054,37 +2130,39 @@ HTML_PAGE = """<!DOCTYPE html>
         <!-- Restore Options -->
         <details class="group bg-slate-950/40 rounded-xl border border-slate-800/80 p-4 transition">
           <summary class="text-xs font-semibold text-slate-400 uppercase tracking-wider cursor-pointer select-none flex items-center justify-between">
-            <span>⚙️ Restore Options (Target Prefix, Suffix, Clean Store)</span>
+            <span>⚙️ Restore Options (Sync Mode, Prefix, Suffix, Clean Store)</span>
             <span class="text-slate-500 group-open:rotate-180 transition-transform">▼</span>
           </summary>
           
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4 pt-4 border-t border-slate-800/80">
             <div>
+              <label class="block text-xs font-medium text-slate-300 mb-1">Sync Strategy (Skip Existing in Store)</label>
+              <select id="restore-skip-mode" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 focus:ring-teal-500/50">
+                <option value="smart" selected>🌟 Smart Sync (Skip identical files, update changed)</option>
+                <option value="always_skip">⏭️ Skip If Present (Never overwrite existing files)</option>
+                <option value="overwrite">🔁 Overwrite Everything (Force upload all)</option>
+              </select>
+            </div>
+
+            <div>
               <label class="block text-xs font-medium text-slate-300 mb-1">Prepend Subfolder Prefix in Store</label>
-              <input type="text" id="restore-target-prefix" placeholder="e.g. restored/ (leave empty for root)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-sm font-mono text-slate-200 placeholder:text-slate-600">
+              <input type="text" id="restore-target-prefix" placeholder="e.g. restored/ (leave empty for root)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600">
             </div>
 
             <div>
               <label class="block text-xs font-medium text-slate-300 mb-1">Filter Files in Backup</label>
-              <input type="text" id="restore-filter-prefix" placeholder="e.g. avatars/ (only restore this folder)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-sm font-mono text-slate-200 placeholder:text-slate-600">
+              <input type="text" id="restore-filter-prefix" placeholder="e.g. avatars/ (only restore this folder)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-600">
             </div>
 
             <div>
               <label class="block text-xs font-medium text-slate-300 mb-1">Upload Worker Threads</label>
-              <div class="flex items-center gap-3">
+              <div class="flex items-center gap-3 pt-1">
                 <input type="range" id="restore-concurrency" min="1" max="32" value="8" class="flex-1 accent-teal-500" oninput="document.getElementById('restore-conc-val').innerText = this.value">
                 <span id="restore-conc-val" class="font-mono text-sm text-teal-400 font-bold w-6 text-right">8</span>
               </div>
             </div>
 
-            <div class="space-y-3 pt-2">
-              <div class="flex items-center gap-3">
-                <input type="checkbox" id="restore-skip" checked class="h-4 w-4 rounded bg-slate-950 border-slate-700 text-teal-500 focus:ring-teal-500/50">
-                <label for="restore-skip" class="text-xs text-slate-300 select-none">
-                  <span class="font-semibold text-slate-200">Skip identical files</span> (Safe resume)
-                </label>
-              </div>
-
+            <div class="space-y-2 pt-2 md:col-span-2">
               <div id="restore-suffix-container" class="flex items-center gap-3">
                 <input type="checkbox" id="restore-random-suffix" class="h-4 w-4 rounded bg-slate-950 border-slate-700 text-teal-500 focus:ring-teal-500/50">
                 <label for="restore-random-suffix" class="text-xs text-slate-300 select-none">
@@ -2104,7 +2182,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <div class="flex items-center gap-3">
                 <input type="checkbox" id="restore-dryrun" class="h-4 w-4 rounded bg-slate-950 border-slate-700 text-teal-500 focus:ring-teal-500/50">
                 <label for="restore-dryrun" class="text-xs text-slate-300 select-none">
-                  <span class="font-semibold text-slate-200">Dry Run</span>
+                  <span class="font-semibold text-slate-200">Dry Run</span> (Preview sync analysis without uploading)
                 </label>
               </div>
             </div>
@@ -2203,6 +2281,14 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
+            <label class="block text-xs font-medium text-slate-300 mb-1">Sync Strategy (Skip Existing)</label>
+            <select id="migrate-skip-mode" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 focus:ring-indigo-500/50">
+              <option value="smart" selected>🌟 Smart Sync (Skip identical files, update changed)</option>
+              <option value="always_skip">⏭️ Skip If Present (Never overwrite destination files)</option>
+              <option value="overwrite">🔁 Overwrite Everything (Force re-transfer all)</option>
+            </select>
+          </div>
+          <div>
             <label class="block text-xs font-medium text-slate-300 mb-1">Target Subfolder Prefix</label>
             <input type="text" id="migrate-target-prefix" placeholder="e.g. vercel-backup/ (optional)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
           </div>
@@ -2210,6 +2296,9 @@ HTML_PAGE = """<!DOCTYPE html>
             <label class="block text-xs font-medium text-slate-300 mb-1">Source Filter Prefix</label>
             <input type="text" id="migrate-filter-prefix" placeholder="e.g. images/ (optional)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200">
           </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
           <div>
             <label class="block text-xs font-medium text-slate-300 mb-1">Worker Threads</label>
             <div class="flex items-center gap-3 pt-1">
@@ -2217,27 +2306,22 @@ HTML_PAGE = """<!DOCTYPE html>
               <span id="migrate-conc-val" class="font-mono text-sm text-indigo-400 font-bold w-6 text-right">8</span>
             </div>
           </div>
-        </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-slate-800">
-          <div class="flex items-center gap-4">
-            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input type="checkbox" id="migrate-skip" checked class="rounded bg-slate-950 text-indigo-500"> Skip Existing
-            </label>
-            <label class="flex items-center gap-2 text-xs text-red-300 cursor-pointer">
+          <div class="flex items-center justify-end gap-4 pt-4">
+            <label class="flex items-center gap-2 text-xs text-red-300 cursor-pointer select-none">
               <input type="checkbox" id="migrate-clean" class="rounded bg-slate-950 text-red-500"> Wipe Target First
             </label>
-            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input type="checkbox" id="migrate-dryrun" class="rounded bg-slate-950 text-indigo-500"> Dry Run
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+              <input type="checkbox" id="migrate-dryrun" class="rounded bg-slate-950 text-indigo-500"> Dry Run Analysis
             </label>
           </div>
+        </div>
 
-          <div class="flex items-center gap-3">
-            <button id="migrate-cancel-btn" onclick="cancelTask()" class="hidden px-5 py-2.5 rounded-xl bg-red-500/20 text-red-300 font-semibold text-xs border border-red-500/30">🛑 Cancel</button>
-            <button id="migrate-start-btn" onclick="startMigration()" class="px-6 py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-purple-500 hover:from-indigo-400 hover:to-purple-400 text-white font-bold text-sm shadow-lg shadow-indigo-500/20 active:scale-95 transition">
-              🚀 Start Direct Migration
-            </button>
-          </div>
+        <div class="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
+          <button id="migrate-cancel-btn" onclick="cancelTask()" class="hidden px-5 py-2.5 rounded-xl bg-red-500/20 text-red-300 font-semibold text-xs border border-red-500/30">🛑 Cancel</button>
+          <button id="migrate-start-btn" onclick="startMigration()" class="px-6 py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-purple-500 hover:from-indigo-400 hover:to-purple-400 text-white font-bold text-sm shadow-lg shadow-indigo-500/20 active:scale-95 transition">
+            🚀 Start Direct Migration
+          </button>
         </div>
       </div>
 
@@ -2275,7 +2359,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
 
         <div class="p-3 bg-slate-950/60 rounded-xl border border-slate-800/80">
-          <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Files Processed</span>
+          <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Files Status</span>
           <span id="stat-files" class="text-sm sm:text-base font-bold font-mono text-slate-200">0 / 0</span>
         </div>
 
@@ -2351,7 +2435,6 @@ HTML_PAGE = """<!DOCTYPE html>
     let pickerSelectedPath = '';
 
     window.addEventListener('DOMContentLoaded', () => {
-      // Restore saved credentials from localStorage
       loadSavedSettings();
       onBackupProviderChange();
       onRestoreProviderChange();
@@ -2602,7 +2685,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const outputPath = document.getElementById('backup-output-path').value.trim();
       const concurrency = parseInt(document.getElementById('backup-concurrency').value, 10);
       const prefix = document.getElementById('backup-prefix').value.trim() || null;
-      const skipExisting = document.getElementById('backup-skip').checked;
+      const skipMode = document.getElementById('backup-skip-mode').value;
       const dryRun = document.getElementById('backup-dryrun').checked;
 
       const payload = {
@@ -2612,7 +2695,7 @@ HTML_PAGE = """<!DOCTYPE html>
         output_zip: mode !== 'files' ? outputPath : null,
         concurrency,
         prefix,
-        skip_existing: skipExisting,
+        skip_mode: skipMode,
         dry_run: dryRun,
       };
 
@@ -2668,7 +2751,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const concurrency = parseInt(document.getElementById('restore-concurrency').value, 10);
       const targetPrefix = document.getElementById('restore-target-prefix').value.trim() || null;
       const filterPrefix = document.getElementById('restore-filter-prefix').value.trim() || null;
-      const skipExisting = document.getElementById('restore-skip').checked;
+      const skipMode = document.getElementById('restore-skip-mode').value;
       const addRandomSuffix = document.getElementById('restore-random-suffix').checked;
       const dryRun = document.getElementById('restore-dryrun').checked;
 
@@ -2678,7 +2761,7 @@ HTML_PAGE = """<!DOCTYPE html>
         concurrency,
         target_prefix: targetPrefix,
         filter_prefix: filterPrefix,
-        skip_existing: skipExisting,
+        skip_mode: skipMode,
         add_random_suffix: addRandomSuffix,
         clean_target: cleanTarget,
         dry_run: dryRun,
@@ -2735,7 +2818,7 @@ HTML_PAGE = """<!DOCTYPE html>
         concurrency: parseInt(document.getElementById('migrate-concurrency').value, 10),
         target_prefix: document.getElementById('migrate-target-prefix').value.trim() || null,
         filter_prefix: document.getElementById('migrate-filter-prefix').value.trim() || null,
-        skip_existing: document.getElementById('migrate-skip').checked,
+        skip_mode: document.getElementById('migrate-skip-mode').value,
         clean_target: cleanTarget,
         dry_run: document.getElementById('migrate-dryrun').checked,
       };
@@ -2849,7 +2932,12 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById('stat-percentage').innerText = `${s.percentage}%`;
         document.getElementById('progress-bar-fill').style.width = `${s.percentage}%`;
         document.getElementById('stat-bytes').innerText = `${formatBytes(s.completed_bytes)} / ${formatBytes(s.total_bytes)}`;
-        document.getElementById('stat-files').innerText = `${s.completed_files} / ${s.total_files}`;
+        
+        let fileStatus = `${s.completed_files} / ${s.total_files}`;
+        if (s.skipped_files > 0) {
+          fileStatus += ` (${s.skipped_files} skipped)`;
+        }
+        document.getElementById('stat-files').innerText = fileStatus;
         document.getElementById('stat-speed').innerText = s.speed_formatted || '0 B/s';
         document.getElementById('stat-eta').innerText = s.eta_formatted || '--:--';
         document.getElementById('stat-elapsed').innerText = formatSeconds(s.elapsed_seconds);
@@ -3177,6 +3265,10 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"success": False, "error": "Another task is already running"}, 409)
                 return
 
+            skip_mode = data.get("skip_mode")
+            if not skip_mode:
+                skip_mode = "smart" if data.get("skip_existing", True) else "overwrite"
+
             def run_backup_worker():
                 try:
                     res = perform_backup(
@@ -3188,7 +3280,7 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
                         output_zip=data.get("output_zip"),
                         concurrency=data.get("concurrency", 8),
                         prefix=data.get("prefix"),
-                        skip_existing=data.get("skip_existing", True),
+                        skip_mode=skip_mode,
                         dry_run=data.get("dry_run", False),
                         progress_callback=task_mgr.update_stats,
                         log_callback=task_mgr.add_log,
@@ -3225,6 +3317,10 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"success": False, "error": "Another task is already running"}, 409)
                 return
 
+            skip_mode = data.get("skip_mode")
+            if not skip_mode:
+                skip_mode = "smart" if data.get("skip_existing", True) else "overwrite"
+
             def run_restore_worker():
                 try:
                     res = perform_restore(
@@ -3235,7 +3331,7 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
                         concurrency=data.get("concurrency", 8),
                         target_prefix=data.get("target_prefix"),
                         filter_prefix=data.get("filter_prefix"),
-                        skip_existing=data.get("skip_existing", True),
+                        skip_mode=skip_mode,
                         add_random_suffix=data.get("add_random_suffix", False),
                         clean_target=data.get("clean_target", False),
                         dry_run=data.get("dry_run", False),
@@ -3261,6 +3357,10 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"success": False, "error": "Another task is already running"}, 409)
                 return
 
+            skip_mode = data.get("skip_mode")
+            if not skip_mode:
+                skip_mode = "smart" if data.get("skip_existing", True) else "overwrite"
+
             def run_migrate_worker():
                 try:
                     res = perform_migration(
@@ -3273,7 +3373,7 @@ class VercelBlobUIHandler(http.server.BaseHTTPRequestHandler):
                         concurrency=data.get("concurrency", 8),
                         target_prefix=data.get("target_prefix"),
                         filter_prefix=data.get("filter_prefix"),
-                        skip_existing=data.get("skip_existing", True),
+                        skip_mode=skip_mode,
                         clean_target=data.get("clean_target", False),
                         dry_run=data.get("dry_run", False),
                         progress_callback=task_mgr.update_stats,
@@ -3313,6 +3413,7 @@ def start_server(port: int = PORT, host: str = DEFAULT_HOST, open_browser: bool 
     print("=" * 72)
     print(f"🌐 Dashboard URL : {url}")
     print("✨ Features      : Backup Tab, Restore Tab, Direct Cloud Migration,")
+    print("                   Incremental Sync (Skip Identical / Update New),")
     print("                   Railway S3 / Tigris Support, Vercel Blob API,")
     print("                   Local Directory Browser, Live Telemetry Monitor.")
     print("🛑 To Stop       : Press Ctrl + C in this terminal.")

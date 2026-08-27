@@ -3,3 +3,5 @@ __pycache__/
 *$py.class
 .DS_Store
 backups/vercel_blob_backup_20260826_144707.zip
+backups/railway_s3_backup_20260827_155306_s3.zip
+backups/vercel_blob_backup_20260827_155843_blob.zip
